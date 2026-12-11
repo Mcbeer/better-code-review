@@ -87,6 +87,18 @@ pub struct HunkReport {
     pub patch: String,
 }
 
+impl HunkReport {
+    /// Inclusive new-side line range. A deletion-only hunk refers to its
+    /// position line.
+    pub fn new_range(&self) -> (u32, u32) {
+        let start = self.new_start.max(1);
+        (
+            start,
+            start.saturating_add(self.new_lines.saturating_sub(1)),
+        )
+    }
+}
+
 /// Runs all detectors on every file and builds a [`Report`].
 pub struct Scorer {
     detectors: Vec<Box<dyn Detector>>,

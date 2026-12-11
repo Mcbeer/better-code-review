@@ -149,12 +149,21 @@ fn strip_fence(text: &str) -> &str {
 /// `path:L<n>` or `path:L<n>-L<m>` (the second `L` is optional) with
 /// `1 <= n <= m`, for a known path, overlapping one of its hunks.
 fn is_line_ref(r: &str, files: &[KnownFile<'_>]) -> bool {
-    let Some((path, range)) = r.rsplit_once(':') else {
+    let Some((path, start, end)) = parse_line_ref(r) else {
         return false;
     };
-    let Some(range) = range.strip_prefix('L') else {
-        return false;
-    };
+    files
+        .iter()
+        .filter(|k| k.path == path)
+        .flat_map(|k| &k.ranges)
+        .any(|(s, e)| start <= *e && *s <= end)
+}
+
+/// Split `path:L<n>` or `path:L<n>-L<m>` into `(path, n, m)`, with
+/// `1 <= n <= m`. The second `L` is optional.
+pub fn parse_line_ref(r: &str) -> Option<(&str, u32, u32)> {
+    let (path, range) = r.rsplit_once(':')?;
+    let range = range.strip_prefix('L')?;
     let num = |s: &str| {
         s.chars()
             .all(|c| c.is_ascii_digit())
@@ -162,19 +171,10 @@ fn is_line_ref(r: &str, files: &[KnownFile<'_>]) -> bool {
             .flatten()
     };
     let (start, end) = match range.split_once('-') {
-        Some((a, b)) => (num(a), num(b.strip_prefix('L').unwrap_or(b))),
-        None => (num(range), num(range)),
+        Some((a, b)) => (num(a)?, num(b.strip_prefix('L').unwrap_or(b))?),
+        None => (num(range)?, num(range)?),
     };
-    let (Some(start), Some(end)) = (start, end) else {
-        return false;
-    };
-    start >= 1
-        && start <= end
-        && files
-            .iter()
-            .filter(|k| k.path == path)
-            .flat_map(|k| &k.ranges)
-            .any(|(s, e)| start <= *e && *s <= end)
+    (start >= 1 && start <= end).then_some((path, start, end))
 }
 
 #[cfg(test)]
@@ -270,6 +270,19 @@ mod tests {
         ] {
             let e = parse_answer(text, &files()).unwrap_err().to_string();
             assert!(e.contains(msg), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn accepts_empty_or_missing_review_focus() {
+        for focus in [", \"review_focus\": []", ""] {
+            let text = format!(
+                "{{\"overview\": \"o\", \"changes\": [{{\"area\": \"a\", \"summary\": \"s\", \"files\": [\"src/a.rs\"], \"lines\": [\"src/a.rs:L2\", \"evil.rs:L1\"]}}]{focus}}}"
+            );
+            let a = parse_answer(&text, &files()).unwrap();
+            assert!(a.review_focus.is_empty(), "{text}");
+            assert_eq!(a.changes[0].files, vec!["src/a.rs"]);
+            assert_eq!(a.changes[0].lines, vec!["src/a.rs:L2"]);
         }
     }
 

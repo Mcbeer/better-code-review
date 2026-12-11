@@ -823,7 +823,18 @@ fn llm_summary_is_opt_in() {
     assert!(!offline_md.contains("AI summary"));
     let ai_start = md.find("### AI summary").unwrap();
     let ai_end = md.find("### High risk").unwrap();
-    assert_eq!(format!("{}{}", &md[..ai_start], &md[ai_end..]), offline_md);
+    // The AI summary embeds the handler.go hunk (indented in its list item);
+    // High risk does not repeat it.
+    let hunk_header = "@@ -20,6 +20,3 @@ func handle(w http.ResponseWriter, r *http.Request) {";
+    let diff = format!(
+        "```diff\n{hunk_header}\n \tbody, err := read(r)\n-\tif err != nil {{\n-\t\treturn\n-\t}}\n \tprocess(body)\n }}\n```\n"
+    );
+    let indented: String = diff.lines().map(|l| format!("  {l}\n")).collect();
+    assert!(md[ai_start..ai_end].contains(&indented), "{md}");
+    assert!(!md[ai_end..].contains(&diff), "{md}");
+    let note = format!("_Diff of hunk `{hunk_header}` is shown in the AI summary above._\n");
+    let without_ai = format!("{}{}", &md[..ai_start], &md[ai_end..]).replace(&note, &diff);
+    assert_eq!(without_ai, offline_md);
 }
 
 #[test]

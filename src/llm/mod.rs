@@ -65,16 +65,7 @@ pub fn summarize_with(
         .iter()
         .map(|f| summary::KnownFile {
             path: f.path.as_str(),
-            ranges: f
-                .hunks
-                .iter()
-                .map(|h| {
-                    // A deletion-only hunk refers to its position line.
-                    let start = h.new_start.max(1);
-                    let end = start.saturating_add(h.new_lines.saturating_sub(1));
-                    (start, end)
-                })
-                .collect(),
+            ranges: f.hunks.iter().map(|h| h.new_range()).collect(),
         })
         .collect();
     let answer = summary::parse_answer(&text, &files)?;

@@ -1,20 +1,32 @@
 //! Markdown renderer for PR descriptions.
 //!
-//! - High: diff hunks plus reasons.
+//! - Verdict: one deterministic triage line under the title.
+//! - AI summary (opt-in): each behavioral change with its diff hunks.
+//! - High: diff hunks plus reasons; hunks already in the AI summary are not
+//!   repeated.
 //! - Medium: one summary line with a link and reasons.
 //! - Low: collapsed in a `<details>` block.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
-use crate::llm::LlmSummary;
+use crate::diff::FileStatus;
+use crate::llm::LlmChange;
+use crate::llm::summary::parse_line_ref;
 use crate::proof::{Proof, ProofStatus};
 use crate::score::{FileReport, HunkReport, Report};
 use crate::signal::{Tier, code};
 
-/// Maximum diff lines shown for one High-risk file.
+/// Maximum diff lines shown for one High-risk file or one AI change.
 const MAX_PATCH_LINES: usize = 200;
+/// Diffs of an AI change up to this many lines are shown inline; longer
+/// ones are collapsed.
+const INLINE_DIFF_LINES: usize = 30;
 /// Maximum missed line numbers or existing test files listed in a proof line.
 const MAX_LISTED: usize = 10;
+
+/// Hunks already shown, as `(file path, hunk index)`.
+type Shown<'a> = HashSet<(&'a str, usize)>;
 
 /// Render the report. `link_base` (for example a blob URL at the head commit)
 /// makes file names into links.
@@ -25,6 +37,7 @@ pub fn render(report: &Report, link_base: Option<&str>) -> String {
         out.push_str("No changes found.\n");
         return out;
     }
+    let _ = writeln!(out, "**Verdict:** {}\n", verdict(report));
     let c = &s.cost;
     let _ = writeln!(
         out,
@@ -32,15 +45,13 @@ pub fn render(report: &Report, link_base: Option<&str>) -> String {
         s.files, s.high, s.medium, s.low, s.total_score, c.high, c.medium, c.low, c.total_score
     );
     proof_summary(&mut out, report);
-    if let Some(ai) = &report.llm_summary {
-        ai_summary(&mut out, ai);
-    }
+    let shown = ai_summary(&mut out, report, link_base);
     let in_tier = |t| report.files.iter().filter(move |f| f.tier == t);
 
     if s.high > 0 {
         out.push_str("### High risk\n\n");
         for f in in_tier(Tier::High) {
-            high_file(&mut out, f, link_base);
+            high_file(&mut out, f, link_base, &shown);
         }
     }
     if s.medium > 0 {
@@ -67,7 +78,7 @@ pub fn render(report: &Report, link_base: Option<&str>) -> String {
     out
 }
 
-fn high_file(out: &mut String, f: &FileReport, link_base: Option<&str>) {
+fn high_file(out: &mut String, f: &FileReport, link_base: Option<&str>, shown_in_ai: &Shown<'_>) {
     let _ = writeln!(
         out,
         "#### {} — {}{}\n",
@@ -97,21 +108,35 @@ fn high_file(out: &mut String, f: &FileReport, link_base: Option<&str>) {
         return;
     }
     let mut budget = MAX_PATCH_LINES;
-    for (shown, h) in shown_hunks(f).enumerate() {
-        let lines = h.patch.lines().count();
-        if lines > budget {
-            let _ = writeln!(
-                out,
-                "_{} more hunk(s) not shown._\n",
-                shown_hunks(f).count() - shown
-            );
-            break;
+    let mut capped = false;
+    for (i, h) in shown_hunks(f).enumerate() {
+        let in_ai = shown_in_ai.contains(&(f.path.as_str(), h.index));
+        if capped && !in_ai {
+            continue;
         }
-        budget -= lines;
+        let lines = if in_ai { 0 } else { h.patch.lines().count() };
+        if lines > budget {
+            let rest = shown_hunks(f)
+                .skip(i)
+                .filter(|h| !shown_in_ai.contains(&(f.path.as_str(), h.index)))
+                .count();
+            let _ = writeln!(out, "_{rest} more hunk(s) not shown._\n");
+            capped = true;
+            continue;
+        }
         if !h.reasons.is_empty() {
             let reasons: Vec<&str> = h.reasons.iter().map(|r| r.reason.as_str()).collect();
             let _ = writeln!(out, "Hunk {}: {}\n", code(&h.header), reasons.join("; "));
         }
+        if in_ai {
+            let _ = writeln!(
+                out,
+                "_Diff of hunk {} is shown in the AI summary above._\n",
+                code(&h.header)
+            );
+            continue;
+        }
+        budget -= lines;
         let fence = fence_for(&h.patch);
         let _ = writeln!(out, "{fence}diff\n{}\n{fence}\n", h.patch);
     }
@@ -146,9 +171,31 @@ fn proof_summary(out: &mut String, report: &Report) {
     }
 }
 
-/// The opt-in LLM summary. All LLM text is untrusted: prose goes through
+/// Deterministic triage verdict: High risk, untested High risk or LLM
+/// concerns need review; Medium risk needs a quick skim; else safe to skim.
+fn verdict(report: &Report) -> &'static str {
+    let s = &report.summary;
+    let concerns = report
+        .llm_summary
+        .as_ref()
+        .is_some_and(|ai| !ai.review_focus.is_empty());
+    if s.high > 0 || s.proof.untested_high_risk > 0 || concerns {
+        "Needs review"
+    } else if s.medium > 0 {
+        "Quick skim"
+    } else {
+        "Safe to skim"
+    }
+}
+
+/// The opt-in LLM summary, with the diff hunks of each change embedded.
+/// Returns the hunks it showed. All LLM text is untrusted: prose goes through
 /// [`sanitize`], and paths, line refs, provider and model are code spans.
-fn ai_summary(out: &mut String, ai: &LlmSummary) {
+fn ai_summary<'a>(out: &mut String, report: &'a Report, link_base: Option<&str>) -> Shown<'a> {
+    let mut shown = Shown::new();
+    let Some(ai) = &report.llm_summary else {
+        return shown;
+    };
     let _ = writeln!(
         out,
         "### AI summary\n\n_Written by an LLM ({} · {}) from this report. Verify before you rely on it._\n",
@@ -156,28 +203,138 @@ fn ai_summary(out: &mut String, ai: &LlmSummary) {
         code(&ai.model)
     );
     let _ = writeln!(out, "**Overview:** {}\n", sanitize(&ai.overview));
-    out.push_str("**Behavioral changes:**\n\n");
+    out.push_str("**What changed:**\n\n");
     for c in &ai.changes {
-        let refs: Vec<String> = c.files.iter().chain(&c.lines).map(|r| code(r)).collect();
-        let refs = if refs.is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", refs.join(", "))
-        };
         let _ = writeln!(
             out,
-            "- **{}:** {}{refs}",
+            "- **{}:** {}{}",
             sanitize(&c.area),
-            sanitize(&c.summary)
+            sanitize(&c.summary),
+            change_refs(report, c, link_base)
         );
+        let hunks = change_hunks(report, c, &shown);
+        embed_hunks(out, &hunks);
+        shown.extend(hunks.iter().map(|(f, h)| (f.path.as_str(), h.index)));
     }
-    out.push('\n');
+    if !out.ends_with("\n\n") {
+        out.push('\n');
+    }
     if !ai.review_focus.is_empty() {
-        out.push_str("**Review focus:**\n\n");
+        out.push_str("**Needs attention:**\n\n");
         for f in &ai.review_focus {
             let _ = writeln!(out, "- {}", sanitize(f));
         }
         out.push('\n');
+    } else if report.summary.proof.untested_high_risk == 0 {
+        out.push_str("**Needs attention:** No concerns found.\n\n");
+    }
+    shown
+}
+
+/// ` — ` and the change's file and line references, linked when
+/// `link_base` is set and the file still exists at head. Empty when there
+/// are none.
+fn change_refs(report: &Report, c: &LlmChange, link_base: Option<&str>) -> String {
+    let base = |path: &str| {
+        let deleted = report
+            .files
+            .iter()
+            .any(|f| f.path == path && f.status == FileStatus::Deleted);
+        link_base.filter(|_| !deleted)
+    };
+    let files = c.files.iter().map(|f| ref_link(f, f, None, base(f)));
+    let lines = c.lines.iter().map(|l| match parse_line_ref(l) {
+        Some((path, start, end)) => ref_link(l, path, Some((start, end)), base(path)),
+        None => code(l),
+    });
+    let refs: Vec<String> = files.chain(lines).collect();
+    if refs.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", refs.join(", "))
+    }
+}
+
+fn ref_link(text: &str, path: &str, lines: Option<(u32, u32)>, link_base: Option<&str>) -> String {
+    let name = code(text);
+    let Some(base) = link_base else {
+        return name;
+    };
+    let anchor = match lines {
+        Some((s, e)) if s < e => format!("#L{s}-L{e}"),
+        Some((s, _)) => format!("#L{s}"),
+        None => String::new(),
+    };
+    format!(
+        "[{name}]({}/{}{anchor})",
+        base.trim_end_matches('/'),
+        encode_path(path)
+    )
+}
+
+/// Hunks of a change that are not shown yet, in report order: hunks that
+/// overlap the change's line references, or all hunks of a file that the
+/// change names without line references. At most [`MAX_PATCH_LINES`] lines.
+fn change_hunks<'a>(
+    report: &'a Report,
+    c: &LlmChange,
+    shown: &Shown<'_>,
+) -> Vec<(&'a FileReport, &'a HunkReport)> {
+    let line_refs: Vec<(&str, u32, u32)> =
+        c.lines.iter().filter_map(|l| parse_line_ref(l)).collect();
+    let mut out = Vec::new();
+    let mut budget = MAX_PATCH_LINES;
+    for f in report.files.iter().filter(|f| !f.binary) {
+        let refs: Vec<(u32, u32)> = line_refs
+            .iter()
+            .filter(|(p, ..)| *p == f.path)
+            .map(|(_, s, e)| (*s, *e))
+            .collect();
+        if refs.is_empty() && !c.files.contains(&f.path) {
+            continue;
+        }
+        for h in &f.hunks {
+            let (s, e) = h.new_range();
+            let hit = refs.is_empty() || refs.iter().any(|(a, b)| *a <= e && s <= *b);
+            let lines = h.patch.lines().count();
+            if !hit || shown.contains(&(f.path.as_str(), h.index)) || lines > budget {
+                continue;
+            }
+            budget -= lines;
+            out.push((f, h));
+        }
+    }
+    out
+}
+
+/// Diff fences for the hunks: inline when short, else in a `<details>` block.
+/// A file label precedes each hunk when the hunks span more than one file.
+/// Every line is indented 2 spaces so it stays inside the change's list item.
+fn embed_hunks(out: &mut String, hunks: &[(&FileReport, &HunkReport)]) {
+    let Some((first, _)) = hunks.first() else {
+        return;
+    };
+    let multi_file = hunks.iter().any(|(f, _)| f.path != first.path);
+    let mut body = String::new();
+    for (f, h) in hunks {
+        if multi_file {
+            let _ = writeln!(body, "{}\n", code(&f.path));
+        }
+        let fence = fence_for(&h.patch);
+        let _ = writeln!(body, "{fence}diff\n{}\n{fence}\n", h.patch);
+    }
+    let lines: usize = hunks.iter().map(|(_, h)| h.patch.lines().count()).sum();
+    if lines > INLINE_DIFF_LINES {
+        body = format!(
+            "<details>\n<summary>Show diff ({lines} lines)</summary>\n\n{body}</details>\n\n"
+        );
+    }
+    out.push('\n');
+    for line in body.split_inclusive('\n') {
+        if line != "\n" {
+            out.push_str("  ");
+        }
+        out.push_str(line);
     }
 }
 
@@ -395,6 +552,7 @@ mod tests {
     use super::*;
     use crate::detectors::Detector;
     use crate::diff::{FileDiff, parse};
+    use crate::llm::{LlmChange, LlmSummary};
     use crate::proof::Prover;
     use crate::proof::coverage::CoverageMap;
     use crate::score::Scorer;
@@ -424,6 +582,10 @@ mod tests {
     #[test]
     fn renders_tiers() {
         let md = render(&report(), None);
+        assert!(
+            md.starts_with("## Change risk report\n\n**Verdict:** Needs review\n\n**3 files**"),
+            "{md}"
+        );
         assert!(md.contains("**3 files** · Risk: High 1 · Medium 1 · Low 1 (total 85) · Cost: High 0 · Medium 0 · Low 3 (total 3)"), "{md}");
         assert!(md.contains("### High risk\n\n#### `high.rs` — Risk: High (60) · Cost: Low (1)\n"));
         assert!(md.contains("- deleted guard\n- Review cost: 2 changed lines (+1)\n"));
@@ -521,7 +683,6 @@ mod tests {
 
     #[test]
     fn renders_sanitized_ai_summary() {
-        use crate::llm::{LlmChange, LlmSummary};
         let mut r = report();
         assert!(!render(&r, None).contains("AI summary"));
         r.llm_summary = Some(LlmSummary {
@@ -557,6 +718,200 @@ mod tests {
         for bad in ["<script", "<img", "<a ", "](", "!["] {
             assert!(!outside_code.contains(bad), "{bad} in {ai}");
         }
+    }
+
+    fn ai(changes: Vec<LlmChange>, review_focus: Vec<&str>) -> Option<LlmSummary> {
+        Some(LlmSummary {
+            provider: "openai".into(),
+            model: "m".into(),
+            overview: "o".into(),
+            changes,
+            review_focus: review_focus.into_iter().map(String::from).collect(),
+        })
+    }
+
+    fn change(files: &[&str], lines: &[&str]) -> LlmChange {
+        LlmChange {
+            area: "a".into(),
+            summary: "s".into(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn verdict_tiers() {
+        let r = report();
+        assert_eq!(verdict(&r), "Needs review");
+        let diff = [file("mid.rs"), file("low.rs")].concat();
+        let mut r = Scorer::new(vec![Box::new(ByName)]).score(&parse(&diff).unwrap());
+        assert_eq!(verdict(&r), "Quick skim");
+        r.llm_summary = ai(vec![change(&[], &[])], vec![]);
+        assert_eq!(verdict(&r), "Quick skim");
+        r.llm_summary = ai(vec![change(&[], &[])], vec!["real bug"]);
+        assert_eq!(verdict(&r), "Needs review");
+        let mut r = Scorer::new(vec![]).score(&parse(&file("low.rs")).unwrap());
+        assert_eq!(verdict(&r), "Safe to skim");
+        assert!(render(&r, None).contains("**Verdict:** Safe to skim\n"));
+        r.summary.proof.untested_high_risk = 1;
+        assert_eq!(verdict(&r), "Needs review");
+    }
+
+    #[test]
+    fn empty_review_focus_says_no_concerns() {
+        let mut r = Scorer::new(vec![]).score(&parse(&file("low.rs")).unwrap());
+        r.llm_summary = ai(vec![change(&["low.rs"], &[])], vec![]);
+        let md = render(&r, None);
+        assert!(
+            md.contains("**Needs attention:** No concerns found.\n"),
+            "{md}"
+        );
+        assert!(!md.contains("Review focus"), "{md}");
+        r.llm_summary = ai(vec![change(&["low.rs"], &[])], vec!["null deref"]);
+        let md = render(&r, None);
+        assert!(
+            md.contains("**Needs attention:**\n\n- null deref\n"),
+            "{md}"
+        );
+        assert!(!md.contains("No concerns found"), "{md}");
+    }
+
+    #[test]
+    fn embeds_short_hunk_inline_and_skips_it_in_high_risk() {
+        let mut r = report();
+        r.llm_summary = ai(vec![change(&[], &["high.rs:L3-L4"])], vec![]);
+        let md = render(&r, Some("https://x/blob/abc"));
+        let ai_part = &md[md.find("### AI summary").unwrap()..md.find("### High risk").unwrap()];
+        assert!(
+            ai_part.contains("- **a:** s — [`high.rs:L3-L4`](https://x/blob/abc/high.rs#L3-L4)\n\n  ```diff\n  @@ -3,2 +3,2 @@\n   ctx\n  -old\n  +new\n  ```\n"),
+            "{ai_part}"
+        );
+        assert!(!ai_part.contains("<details>"), "{ai_part}");
+        let high = &md[md.find("### High risk").unwrap()..md.find("### Medium risk").unwrap()];
+        assert!(high.contains("- deleted guard"), "{high}");
+        assert!(
+            high.contains("_Diff of hunk `@@ -3,2 +3,2 @@` is shown in the AI summary above._"),
+            "{high}"
+        );
+        assert!(!high.contains("```diff"), "no duplicate hunk: {high}");
+        assert_eq!(md.matches("+new\n").count(), 1, "{md}");
+    }
+
+    #[test]
+    fn diffs_stay_inside_their_list_items() {
+        let long: String = (0..40).map(|i| format!("+x{i}\n")).collect();
+        let diff = format!(
+            "{}--- a/big.rs\n+++ b/big.rs\n@@ -1,0 +1,40 @@\n{long}",
+            file("low.rs")
+        );
+        let mut r = Scorer::new(vec![]).score(&parse(&diff).unwrap());
+        r.llm_summary = ai(
+            vec![change(&["low.rs"], &[]), change(&["big.rs"], &[])],
+            vec![],
+        );
+        let md = render(&r, None);
+        assert!(
+            md.contains("- **a:** s — `low.rs`\n\n  ```diff\n  @@ -3,2 +3,2 @@\n   ctx\n  -old\n  +new\n  ```\n\n- **a:** s — `big.rs`\n\n  <details>\n  <summary>Show diff (41 lines)</summary>\n\n  ```diff\n  @@ -1,0 +1,40 @@\n  +x0\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("  +x39\n  ```\n\n  </details>\n\n**Needs attention:**"),
+            "{md}"
+        );
+        let ai_part =
+            &md[md.find("**What changed:**").unwrap()..md.find("**Needs attention:**").unwrap()];
+        for line in ai_part.lines().skip(2) {
+            assert!(
+                line.is_empty() || line.starts_with("- **") || line.starts_with("  "),
+                "unindented line {line:?} in {ai_part}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_file_refs_are_not_links() {
+        let diff = format!(
+            "--- a/gone.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n{}",
+            file("low.rs")
+        );
+        let mut r = Scorer::new(vec![]).score(&parse(&diff).unwrap());
+        r.llm_summary = ai(
+            vec![change(&["gone.rs", "low.rs"], &["gone.rs:L1"])],
+            vec![],
+        );
+        let md = render(&r, Some("https://x/blob/abc"));
+        assert!(
+            md.contains(
+                "- **a:** s — `gone.rs`, [`low.rs`](https://x/blob/abc/low.rs), `gone.rs:L1`\n"
+            ),
+            "{md}"
+        );
+        let ai_part =
+            &md[md.find("### AI summary").unwrap()..md.find("<details>\n<summary>Low").unwrap()];
+        assert!(!ai_part.contains("abc/gone.rs"), "{ai_part}");
+    }
+
+    #[test]
+    fn capped_high_file_still_notes_ai_shown_hunks() {
+        struct High;
+        impl Detector for High {
+            fn detect(&self, _: &FileDiff) -> Vec<Signal> {
+                vec![Signal::file("t", 60, "risky")]
+            }
+        }
+        let big = |start: usize| -> String {
+            let body: String = (0..150).map(|i| format!("+y{i}\n")).collect();
+            format!("@@ -{start},0 +{start},150 @@\n{body}")
+        };
+        let diff = format!(
+            "--- a/h.rs\n+++ b/h.rs\n{}{}@@ -900 +1200 @@\n-old\n+new\n",
+            big(1),
+            big(400)
+        );
+        let mut r = Scorer::new(vec![Box::new(High)]).score(&parse(&diff).unwrap());
+        r.llm_summary = ai(vec![change(&[], &["h.rs:L1200"])], vec![]);
+        let md = render(&r, None);
+        let high = &md[md.find("### High risk").unwrap()..];
+        assert_eq!(high.matches("```diff").count(), 1, "{high}");
+        assert!(high.contains("_1 more hunk(s) not shown._\n"), "{high}");
+        assert!(
+            high.contains("_Diff of hunk `@@ -900 +1200 @@` is shown in the AI summary above._"),
+            "{high}"
+        );
+        assert_eq!(high.matches("more hunk(s) not shown").count(), 1, "{high}");
+    }
+
+    #[test]
+    fn collapses_long_hunks_and_uses_safe_fence() {
+        let body: String = (0..40).map(|i| format!("+x{i} ```\n")).collect();
+        let diff = format!("--- a/big.rs\n+++ b/big.rs\n@@ -1,0 +1,40 @@\n{body}");
+        let mut r = Scorer::new(vec![]).score(&parse(&diff).unwrap());
+        // Only `files` given: falls back to all hunks of the file.
+        r.llm_summary = ai(vec![change(&["big.rs"], &[])], vec![]);
+        let md = render(&r, None);
+        assert!(
+            md.contains("- **a:** s — `big.rs`\n\n  <details>\n  <summary>Show diff (41 lines)</summary>\n\n  ````diff\n  @@ -1,0 +1,40 @@\n  +x0 ```\n"),
+            "{md}"
+        );
+        assert!(md.contains("  +x39 ```\n  ````\n\n  </details>\n"), "{md}");
+    }
+
+    #[test]
+    fn change_hunks_match_line_refs_and_skip_shown() {
+        let diff = "--- a/f.rs\n+++ b/f.rs\n@@ -1 +1 @@\n-a\n+b\n@@ -50 +50 @@\n-c\n+d\n";
+        let r = Scorer::new(vec![]).score(&parse(diff).unwrap());
+        let mut shown = Shown::new();
+        let idx = |c: &LlmChange, shown: &Shown<'_>| -> Vec<usize> {
+            change_hunks(&r, c, shown)
+                .iter()
+                .map(|(_, h)| h.index)
+                .collect()
+        };
+        assert_eq!(idx(&change(&["f.rs"], &["f.rs:L50"]), &shown), vec![1]);
+        assert_eq!(idx(&change(&["f.rs"], &[]), &shown), vec![0, 1]);
+        assert!(idx(&change(&["other.rs"], &[]), &shown).is_empty());
+        shown.insert(("f.rs", 0));
+        assert_eq!(idx(&change(&["f.rs"], &[]), &shown), vec![1]);
     }
 
     #[test]
