@@ -1,0 +1,320 @@
+name: Review Report
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  review-report:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    # Configure the `review-report` GitHub Environment to allow deployments from
+    # protected `main` only and store `BCR_LLM_API_KEY` as an environment secret.
+    environment: review-report
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.validate.outputs.eligible }}
+      pr_number: ${{ steps.validate.outputs.pr_number }}
+    steps:
+      - name: Checkout trusted main tool
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          path: _bcr_tool
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: _bcr_tool
+
+      - name: Build trusted better-code-review
+        working-directory: _bcr_tool
+        run: cargo build --release
+
+      - name: Download CI coverage artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pr-coverage
+          path: _coverage
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Validate PR metadata against GitHub API
+        id: validate
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const repoFullName = `${owner}/${repo}`;
+
+            let meta;
+            try {
+              meta = JSON.parse(fs.readFileSync('_coverage/pr-meta.json', 'utf8'));
+            } catch (err) {
+              core.info(`Skipping review report: unable to read pr-meta.json (${err.message}).`);
+              core.setOutput('eligible', 'false');
+              return;
+            }
+
+            if (!Number.isInteger(meta.pr_number) || meta.pr_number <= 0 || typeof meta.head_sha !== 'string') {
+              core.info('Skipping review report: invalid pr-meta.json fields.');
+              core.setOutput('eligible', 'false');
+              return;
+            }
+
+            const run = context.payload.workflow_run;
+            const repoId = context.payload.repository.id;
+            const runHeadRepoId = run.head_repository && run.head_repository.id;
+            if (runHeadRepoId !== repoId) {
+              core.info('Skipping review report: triggering workflow_run is not from this repository.');
+              core.setOutput('eligible', 'false');
+              return;
+            }
+
+            const runPrs = Array.isArray(run.pull_requests) ? run.pull_requests : [];
+            const matchedRunPr = runPrs.find(
+              (entry) =>
+                entry.number === meta.pr_number &&
+                entry.head &&
+                entry.head.sha === meta.head_sha &&
+                entry.head.sha === run.head_sha
+            );
+            if (!matchedRunPr) {
+              core.info(`Skipping review report: PR #${meta.pr_number} is not bound to triggering workflow_run #${run.id}.`);
+              core.setOutput('eligible', 'false');
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: matchedRunPr.number,
+            });
+
+            if (pr.state !== 'open') {
+              core.info(`Skipping review report: PR #${pr.number} is ${pr.state}.`);
+              core.setOutput('eligible', 'false');
+              return;
+            }
+            if (pr.base.ref !== 'main') {
+              core.info(`Skipping review report: PR #${pr.number} targets ${pr.base.ref}, not main.`);
+              core.setOutput('eligible', 'false');
+              return;
+            }
+            if (pr.head.sha !== meta.head_sha || pr.head.sha !== run.head_sha) {
+              core.info(`Skipping review report: PR head ${pr.head.sha} does not match artifact/run head.`);
+              core.setOutput('eligible', 'false');
+              return;
+            }
+            if (
+              !pr.head.repo ||
+              pr.head.repo.id !== runHeadRepoId ||
+              pr.head.repo.id !== repoId ||
+              pr.head.repo.full_name !== repoFullName ||
+              meta.head_repo_full_name !== repoFullName
+            ) {
+              core.info('Skipping review report: fork PRs are not eligible.');
+              core.setOutput('eligible', 'false');
+              return;
+            }
+            if (pr.user && pr.user.login === 'dependabot[bot]') {
+              core.info('Skipping review report: dependabot PR.');
+              core.setOutput('eligible', 'false');
+              return;
+            }
+
+            core.setOutput('eligible', 'true');
+            core.setOutput('pr_number', String(pr.number));
+            core.setOutput('base_sha', pr.base.sha);
+            core.setOutput('head_sha', pr.head.sha);
+
+      - name: Checkout PR repo
+        if: steps.validate.outputs.eligible == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.validate.outputs.head_sha }}
+          path: pr_repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate review report
+        if: steps.validate.outputs.eligible == 'true'
+        env:
+          BASE_SHA: ${{ steps.validate.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+          LINK_BASE: ${{ github.server_url }}/${{ github.repository }}/blob/${{ steps.validate.outputs.head_sha }}
+          BCR_LLM_PROVIDER: ${{ vars.BCR_LLM_PROVIDER }}
+          BCR_LLM_MODEL: ${{ vars.BCR_LLM_MODEL }}
+          BCR_LLM_ENDPOINT: ${{ vars.BCR_LLM_ENDPOINT }}
+          BCR_LLM_AUTH: ${{ vars.BCR_LLM_AUTH }}
+          BCR_LLM_API_KEY: ${{ secrets.BCR_LLM_API_KEY }}
+        run: |
+          mkdir -p _report
+          _bcr_tool/target/release/better-code-review \
+            --repo pr_repo \
+            --range "$BASE_SHA...$HEAD_SHA" \
+            --coverage _coverage/lcov.info \
+            --link-base "$LINK_BASE" \
+            > _report/report.md
+
+      - name: Write verified metadata
+        if: steps.validate.outputs.eligible == 'true'
+        env:
+          PR_NUMBER: ${{ steps.validate.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+        run: |
+          jq -n \
+            --argjson pr_number "$PR_NUMBER" \
+            --arg head_sha "$HEAD_SHA" \
+            '{pr_number: $pr_number, head_sha: $head_sha}' \
+            > _report/verified-meta.json
+
+      - name: Upload review report artifact
+        if: steps.validate.outputs.eligible == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: review-report
+          path: |
+            _report/report.md
+            _report/verified-meta.json
+          retention-days: 1
+
+  post-comment:
+    needs: review-report
+    if: needs.review-report.outputs.eligible == 'true'
+    concurrency:
+      group: review-comment-${{ needs.review-report.outputs.pr_number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download review report artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: review-report
+          path: _report
+
+      - name: Post or update sticky PR comment
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const meta = JSON.parse(fs.readFileSync('_report/verified-meta.json', 'utf8'));
+            const pull_number = meta.pr_number;
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number,
+            });
+            if (pr.state !== 'open' || pr.head.sha !== meta.head_sha) {
+              core.info(
+                `Skipping comment: PR #${pull_number} is ${pr.state} at ${pr.head.sha} (expected ${meta.head_sha}).`
+              );
+              return;
+            }
+
+            const marker = '<!-- better-code-review -->\n';
+            const maxLen = 65000;
+            const notice = '\n\n_(Report truncated to fit GitHub comment size limit.)_';
+
+            function closingFor(openFenceLen, openDetails) {
+              let closing = '';
+              if (openFenceLen > 0) {
+                closing += '\n' + '`'.repeat(openFenceLen);
+              }
+              if (openDetails > 0) {
+                closing += '\n</details>'.repeat(openDetails);
+              }
+              return closing;
+            }
+
+            function truncateMarkdown(text, limit) {
+              if (text.length <= limit) {
+                return text;
+              }
+              const lines = text.split('\n');
+              const kept = [];
+              let keptLen = 0;
+              let openFenceLen = 0;
+              let openDetails = 0;
+
+              for (const line of lines) {
+                let nextFenceLen = openFenceLen;
+                let nextDetails = openDetails;
+
+                if (openFenceLen === 0) {
+                  const openMatch = line.match(/^ {0,3}(`{3,})([^`]*)$/);
+                  if (openMatch) {
+                    nextFenceLen = openMatch[1].length;
+                  } else if (/^\s*<details>\s*$/i.test(line)) {
+                    nextDetails += 1;
+                  } else if (/^\s*<\/details>\s*$/i.test(line)) {
+                    nextDetails = Math.max(0, nextDetails - 1);
+                  }
+                } else {
+                  const closeMatch = line.match(/^ {0,3}(`{3,})[ \t]*$/);
+                  if (closeMatch && closeMatch[1].length >= openFenceLen) {
+                    nextFenceLen = 0;
+                  }
+                }
+
+                const nextLen = (kept.length > 0 ? keptLen + 1 : 0) + line.length;
+                const totalLen = nextLen + closingFor(nextFenceLen, nextDetails).length + notice.length;
+                if (totalLen > limit) {
+                  break;
+                }
+
+                kept.push(line);
+                keptLen = nextLen;
+                openFenceLen = nextFenceLen;
+                openDetails = nextDetails;
+              }
+
+              return kept.join('\n') + closingFor(openFenceLen, openDetails) + notice;
+            }
+
+            const raw = fs.readFileSync('_report/report.md', 'utf8');
+            const body = truncateMarkdown(marker + raw, maxLen);
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: pull_number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) =>
+                c.user &&
+                c.user.login === 'github-actions[bot]' &&
+                typeof c.body === 'string' &&
+                c.body.startsWith('<!-- better-code-review -->')
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pull_number,
+                body,
+              });
+            }
