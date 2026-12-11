@@ -32,17 +32,27 @@ Group changes by behavior, not by file. Use file paths and line ranges exactly a
 Put Untested High Risk files and risky hunks first in review_focus.";
 
 /// The user prompt: summary counts, Untested High Risk files, then High
-/// files with prioritized hunks and Medium files without hunks. Low files and
-/// lockfiles are skipped. The result is at most [`MAX_PROMPT_BYTES`].
+/// files with prioritized hunks and Medium files without hunks. Lockfiles are
+/// skipped; Low files are included with hunks when no High/Medium files exist.
+/// The result is at most [`MAX_PROMPT_BYTES`].
 pub fn user_prompt(report: &Report) -> String {
     let budget = MAX_PROMPT_BYTES - RESERVE;
     let mut out = header(report);
     let mut omitted = 0usize;
-    let files = report
+    let mut files: Vec<&FileReport> = report
         .files
         .iter()
-        .filter(|f| f.tier != Tier::Low && !is_lockfile(&f.path));
-    for (i, f) in files.enumerate() {
+        .filter(|f| f.tier != Tier::Low && !is_lockfile(&f.path))
+        .collect();
+    let low_fallback = files.is_empty();
+    if low_fallback {
+        files = report
+            .files
+            .iter()
+            .filter(|f| !is_lockfile(&f.path))
+            .collect();
+    }
+    for (i, f) in files.into_iter().enumerate() {
         let n = i + 1;
         let open = format!("=====BEGIN UNTRUSTED FILE {n}=====\n");
         let close = format!("=====END UNTRUSTED FILE {n}=====\n\n");
@@ -53,7 +63,7 @@ pub fn user_prompt(report: &Report) -> String {
         }
         out.push_str(&open);
         out.push_str(&head);
-        if f.tier == Tier::High && !f.binary {
+        if (f.tier == Tier::High || low_fallback) && !f.binary {
             push_hunks(&mut out, f, budget - close.len());
         }
         out.push_str(&close);
@@ -349,6 +359,15 @@ mod tests {
         );
         let starts = |m: &str| p.lines().filter(|l| l.starts_with(m)).count();
         assert_eq!(starts("=====BEGIN"), starts("=====END"));
+    }
+
+    #[test]
+    fn falls_back_to_low_files_when_no_high_or_medium_exist() {
+        let diff = "--- a/low.rs\n+++ b/low.rs\n@@ -1 +1 @@\n-a()\n+d()\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-a\n+e\n";
+        let p = user_prompt(&report(diff));
+        assert!(p.contains("path: low.rs\n"), "{p}");
+        assert!(p.contains("+d()"), "low fallback includes hunks: {p}");
+        assert!(!p.contains("Cargo.lock"), "lockfiles stay skipped: {p}");
     }
 
     #[test]
