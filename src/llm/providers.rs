@@ -92,7 +92,6 @@ impl Wire for AnthropicMessages {
         json!({
             "model": model,
             "max_tokens": MAX_OUTPUT_TOKENS,
-            "temperature": 0,
             "system": system,
             "messages": [{"role": "user", "content": user}],
         })
@@ -243,6 +242,8 @@ mod tests {
     fn wire_shape_details() {
         let chat = OpenAiChat.body("o3", "s", "u");
         assert!(chat.get("temperature").is_none(), "{chat}");
+        let anthropic = AnthropicMessages.body("claude", "s", "u");
+        assert!(anthropic.get("temperature").is_none(), "{anthropic}");
         assert_eq!(OpenAiResponses.body("m", "s", "u")["store"], false);
         // Empty `output_text` falls back to the output parts.
         let r = json!({"output_text": "  ", "output": [{"content": [{"text": "{}"}]}]});
