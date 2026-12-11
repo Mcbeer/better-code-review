@@ -15,17 +15,22 @@ fn fixture(name: &str) -> PathBuf {
 fn run(args: &[&str], stdin: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_better-code-review"))
         .args(args)
+        // Keep the developer's LLM settings out of the tests.
+        .env_remove("BCR_LLM_PROVIDER")
+        .env_remove("BCR_LLM_MODEL")
+        .env_remove("BCR_LLM_ENDPOINT")
+        .env_remove("BCR_LLM_API_KEY")
+        .env_remove("BCR_LLM_AUTH")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start CLI");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    // A CLI that fails fast may exit before it reads stdin.
+    let written = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    if let Err(e) = written {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -726,4 +731,147 @@ fn go_coverprofile_with_module_and_repo_tests() {
         md.contains("**Test proof:** Verified 0 · Partial 1 · Changed tests only 0 · Existing tests only 1 · Untested 0 · Not applicable 1\n"),
         "{md}"
     );
+}
+
+/// A mock OpenAI Responses server that answers `count` requests. Returns
+/// the base URL and the received request lines.
+fn mock_llm(count: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Read};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let answer = r#"{"overview": "Removes the error guard in the handler.", "changes": [{"area": "request handling", "summary": "errors from read() are no longer returned", "files": ["src/handler.go"], "lines": ["src/handler.go:L20-L22"]}], "review_focus": ["handler.go has no tests"]}"#;
+    let body = serde_json::json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": answer}]}]}).to_string();
+    let handle = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut len = 0;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut raw = vec![0; len];
+            reader.read_exact(&mut raw).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            lines.push(request_line.trim_end().to_string());
+        }
+        lines
+    });
+    (base, handle)
+}
+
+#[test]
+fn llm_summary_is_opt_in() {
+    let (base, server) = mock_llm(2);
+    let endpoint = format!("{base}/openai/v1");
+    let llm = [
+        "--llm-provider",
+        "openai-responses",
+        "--llm-model",
+        "gpt-test",
+        "--llm-endpoint",
+        endpoint.as_str(),
+        "--llm-api-key",
+        "sk-cli-secret",
+    ];
+    let json_args: Vec<&str> = ["--format", "json"].iter().chain(&llm).copied().collect();
+    let with: Value = serde_json::from_str(&stdout(&json_args, "mixed.diff")).unwrap();
+    let md = stdout(&llm, "mixed.diff");
+    assert_eq!(
+        server.join().unwrap(),
+        vec!["POST /openai/v1/responses HTTP/1.1"; 2]
+    );
+
+    let ai = &with["llm_summary"];
+    assert_eq!(ai["provider"], "openai-responses");
+    assert_eq!(ai["model"], "gpt-test");
+    assert_eq!(ai["overview"], "Removes the error guard in the handler.");
+    assert_eq!(ai["changes"][0]["files"][0], "src/handler.go");
+    assert_eq!(ai["changes"][0]["lines"][0], "src/handler.go:L20-L22");
+    assert!(md.contains("### AI summary"), "{md}");
+    assert!(
+        md.contains("- **request handling:** errors from read\\(\\) are no longer returned — `src/handler.go`, `src/handler.go:L20-L22`"),
+        "{md}"
+    );
+    assert!(md.find("### AI summary") < md.find("### High risk"));
+    assert!(!md.contains("sk-cli-secret") && !with.to_string().contains("sk-cli-secret"));
+
+    // Without LLM flags the output has no summary, and the rest is the same.
+    let offline_json = stdout(&["--format", "json"], "mixed.diff");
+    assert!(!offline_json.contains("llm_summary"));
+    let mut stripped = with.clone();
+    stripped.as_object_mut().unwrap().remove("llm_summary");
+    assert_eq!(
+        stripped,
+        serde_json::from_str::<Value>(&offline_json).unwrap()
+    );
+    let offline_md = stdout(&[], "mixed.diff");
+    assert!(!offline_md.contains("AI summary"));
+    let ai_start = md.find("### AI summary").unwrap();
+    let ai_end = md.find("### High risk").unwrap();
+    assert_eq!(format!("{}{}", &md[..ai_start], &md[ai_end..]), offline_md);
+}
+
+#[test]
+fn llm_failure_is_a_warning_and_bad_config_is_an_error() {
+    // Nothing listens on this port after the listener is dropped.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let endpoint = format!("http://127.0.0.1:{port}/v1");
+    let diff = std::fs::read_to_string(fixture("mixed.diff")).unwrap();
+    let out = run(
+        &[
+            "--stdin",
+            "--llm-provider",
+            "openai",
+            "--llm-model",
+            "m",
+            "--llm-endpoint",
+            &endpoint,
+            "--llm-api-key",
+            "sk-cli-secret",
+        ],
+        &diff,
+    );
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("warning: LLM summary skipped:"), "{err}");
+    assert!(!err.contains("sk-cli-secret"), "{err}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("AI summary"));
+
+    let out = run(
+        &[
+            "--stdin",
+            "--llm-provider",
+            "openai",
+            "--llm-model",
+            "m",
+            "--llm-endpoint",
+            "http://gateway.example.com/v1",
+            "--llm-api-key",
+            "sk-cli-secret",
+        ],
+        &diff,
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("invalid --llm-endpoint"), "{err}");
+    assert!(!err.contains("sk-cli-secret"), "{err}");
 }

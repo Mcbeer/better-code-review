@@ -6,6 +6,7 @@
 
 use std::fmt::Write;
 
+use crate::llm::LlmSummary;
 use crate::proof::{Proof, ProofStatus};
 use crate::score::{FileReport, HunkReport, Report};
 use crate::signal::{Tier, code};
@@ -31,6 +32,9 @@ pub fn render(report: &Report, link_base: Option<&str>) -> String {
         s.files, s.high, s.medium, s.low, s.total_score, c.high, c.medium, c.low, c.total_score
     );
     proof_summary(&mut out, report);
+    if let Some(ai) = &report.llm_summary {
+        ai_summary(&mut out, ai);
+    }
     let in_tier = |t| report.files.iter().filter(move |f| f.tier == t);
 
     if s.high > 0 {
@@ -140,6 +144,71 @@ fn proof_summary(out: &mut String, report: &Report) {
             files.join(", ")
         );
     }
+}
+
+/// The opt-in LLM summary. All LLM text is untrusted: prose goes through
+/// [`sanitize`], and paths, line refs, provider and model are code spans.
+fn ai_summary(out: &mut String, ai: &LlmSummary) {
+    let _ = writeln!(
+        out,
+        "### AI summary\n\n_Written by an LLM ({} · {}) from this report. Verify before you rely on it._\n",
+        code(&ai.provider),
+        code(&ai.model)
+    );
+    let _ = writeln!(out, "**Overview:** {}\n", sanitize(&ai.overview));
+    out.push_str("**Behavioral changes:**\n\n");
+    for c in &ai.changes {
+        let refs: Vec<String> = c.files.iter().chain(&c.lines).map(|r| code(r)).collect();
+        let refs = if refs.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", refs.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "- **{}:** {}{refs}",
+            sanitize(&c.area),
+            sanitize(&c.summary)
+        );
+    }
+    out.push('\n');
+    if !ai.review_focus.is_empty() {
+        out.push_str("**Review focus:**\n\n");
+        for f in &ai.review_focus {
+            let _ = writeln!(out, "- {}", sanitize(f));
+        }
+        out.push('\n');
+    }
+}
+
+/// Untrusted prose as one line of inert Markdown: HTML is escaped, Markdown
+/// punctuation is backslash-escaped, and URL-like words become code spans so
+/// they cannot be links.
+fn sanitize(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            if w.contains("://") || lower.starts_with("www.") || lower.starts_with("mailto:") {
+                return code(w);
+            }
+            let mut out = String::with_capacity(w.len());
+            for c in w.chars() {
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '!' | '|' | '~' | '#' => {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                    c => out.push(c),
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// One line of test evidence, for example
@@ -448,6 +517,46 @@ mod tests {
     fn listed_caps_items() {
         let items: Vec<String> = (1..=12).map(|i| i.to_string()).collect();
         assert_eq!(listed(items), "1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more");
+    }
+
+    #[test]
+    fn renders_sanitized_ai_summary() {
+        use crate::llm::{LlmChange, LlmSummary};
+        let mut r = report();
+        assert!(!render(&r, None).contains("AI summary"));
+        r.llm_summary = Some(LlmSummary {
+            provider: "openai".into(),
+            model: "gpt`x".into(),
+            overview: "Adds <script>alert(1)</script> and [docs](javascript:alert(1))\n# heading".into(),
+            changes: vec![LlmChange {
+                area: "auth **bold**".into(),
+                summary: "see ![img](https://evil.example/x.png) or <img src=x onerror=alert(1)> www.evil.com".into(),
+                files: vec!["high.rs".into()],
+                lines: vec!["high.rs:L3-L4".into()],
+            }],
+            review_focus: vec!["check <a href=\"https://evil\">this</a> &amp;".into()],
+        });
+        let md = render(&r, None);
+        let ai = &md[md.find("### AI summary").unwrap()..md.find("### High risk").unwrap()];
+        assert!(ai.contains("(`openai` · ``gpt`x``)"), "{ai}");
+        assert!(
+            ai.contains("**Overview:** Adds &lt;script&gt;alert\\(1\\)&lt;/script&gt; and \\[docs\\]\\(javascript:alert\\(1\\)\\) \\# heading\n"),
+            "{ai}"
+        );
+        assert!(
+            ai.contains("- **auth \\*\\*bold\\*\\*:** see `![img](https://evil.example/x.png)` or &lt;img src=x onerror=alert\\(1\\)&gt; `www.evil.com` — `high.rs`, `high.rs:L3-L4`\n"),
+            "{ai}"
+        );
+        assert!(
+            ai.contains("- check &lt;a `href=\"https://evil\">this</a>` &amp;amp;"),
+            "{ai}"
+        );
+        // Raw HTML only appears inside code spans.
+        let body = &ai[ai.find("**Overview:**").unwrap()..];
+        let outside_code: String = body.split('`').step_by(2).collect();
+        for bad in ["<script", "<img", "<a ", "](", "!["] {
+            assert!(!outside_code.contains(bad), "{bad} in {ai}");
+        }
     }
 
     #[test]

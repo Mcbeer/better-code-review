@@ -5,6 +5,7 @@ use serde::Serialize;
 use crate::cost::{self, Cost};
 use crate::detectors::Detector;
 use crate::diff::{FileDiff, FileStatus, Hunk};
+use crate::llm::LlmSummary;
 use crate::proof::{DiffProver, Proof, ProofSummary, Prover};
 use crate::signal::{Signal, Tier};
 
@@ -13,6 +14,9 @@ use crate::signal::{Signal, Tier};
 pub struct Report {
     pub summary: Summary,
     pub files: Vec<FileReport>,
+    /// Opt-in LLM summary (Pass 3). Absent from JSON when not requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_summary: Option<LlmSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -133,6 +137,7 @@ impl Scorer {
         Report {
             summary,
             files: reports,
+            llm_summary: None,
         }
     }
 

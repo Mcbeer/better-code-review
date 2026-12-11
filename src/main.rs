@@ -2,6 +2,10 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use better_code_review::llm::{
+    self,
+    config::{LlmConfig, LlmOptions, Secret},
+};
 use better_code_review::{default_scorer, diff, render, source};
 use clap::{Parser, ValueEnum};
 
@@ -39,6 +43,49 @@ struct Args {
     /// Coverage report (LCOV, Go coverprofile or Cobertura XML). Repeat for more reports.
     #[arg(long, value_name = "PATH")]
     coverage: Vec<PathBuf>,
+
+    /// Opt-in LLM summary: openai, openai-responses, anthropic or gemini [env: BCR_LLM_PROVIDER].
+    #[arg(long, value_name = "PROVIDER")]
+    llm_provider: Option<String>,
+
+    /// LLM model name [env: BCR_LLM_MODEL].
+    #[arg(long, value_name = "MODEL")]
+    llm_model: Option<String>,
+
+    /// Base URL of the LLM API or a custom gateway [env: BCR_LLM_ENDPOINT].
+    #[arg(long, value_name = "URL")]
+    llm_endpoint: Option<String>,
+
+    /// LLM API key [env: BCR_LLM_API_KEY, then OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY].
+    #[arg(long, value_name = "KEY")]
+    llm_api_key: Option<String>,
+
+    /// How to send the key: auto, bearer, x-api-key or goog-api-key [env: BCR_LLM_AUTH].
+    #[arg(long, value_name = "MODE")]
+    llm_auth: Option<String>,
+
+    /// Extra LLM request header `Name: Value`. Repeat for more headers.
+    #[arg(long, value_name = "HEADER")]
+    llm_header: Vec<String>,
+
+    /// Allow an http:// LLM endpoint on a non-loopback host.
+    #[arg(long)]
+    llm_allow_insecure_http: bool,
+}
+
+impl Args {
+    /// LLM settings. Moves the key and headers out of the arguments into secrets.
+    fn llm_options(&mut self) -> LlmOptions {
+        LlmOptions {
+            provider: self.llm_provider.take(),
+            model: self.llm_model.take(),
+            endpoint: self.llm_endpoint.take(),
+            api_key: self.llm_api_key.take().map(Secret::new),
+            auth: self.llm_auth.take(),
+            headers: self.llm_header.drain(..).map(Secret::new).collect(),
+            allow_insecure_http: self.llm_allow_insecure_http,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -57,7 +104,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Args) -> Result<String, Box<dyn std::error::Error>> {
+fn run(mut args: Args) -> Result<String, Box<dyn std::error::Error>> {
+    // Check the LLM settings before any work, so a bad flag fails fast.
+    let llm = LlmConfig::from_options(args.llm_options(), |k| std::env::var(k).ok())?;
     let repo = args
         .repo
         .or_else(|| args.range.as_ref().map(|_| PathBuf::from(".")));
@@ -67,7 +116,14 @@ fn run(args: Args) -> Result<String, Box<dyn std::error::Error>> {
         _ => return Err("no input: pipe a diff to stdin or pass --range".into()),
     };
     let files = diff::parse(&input)?;
-    let report = default_scorer(repo.as_deref(), &args.coverage)?.score(&files);
+    let mut report = default_scorer(repo.as_deref(), &args.coverage)?.score(&files);
+    if let Some(config) = &llm {
+        // The summary is optional: an LLM failure is a warning, not an error.
+        match llm::summarize(&report, config) {
+            Ok(summary) => report.llm_summary = Some(summary),
+            Err(e) => eprintln!("warning: LLM summary skipped: {e}"),
+        }
+    }
     Ok(match args.format {
         Format::Markdown => render::markdown::render(&report, args.link_base.as_deref()),
         Format::Json => render::json::render(&report) + "\n",

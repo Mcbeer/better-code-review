@@ -1,11 +1,13 @@
 //! Pass 1: deterministic risk scoring of unified diffs.
 //! Pass 2: test proof of changed production files.
+//! Pass 3: opt-in LLM behavioral summary.
 
 pub mod cosmetic;
 pub mod cost;
 pub mod detectors;
 pub mod diff;
 pub mod lang;
+pub mod llm;
 pub mod proof;
 pub mod render;
 pub mod score;
