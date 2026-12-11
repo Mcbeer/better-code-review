@@ -1,0 +1,3 @@
+# Fixture CODEOWNERS
+*               @org/everyone
+/src/billing.rs @org/payments

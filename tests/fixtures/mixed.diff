@@ -1,0 +1,60 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 1111111..2222222 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -6,3 +6,4 @@ edition = "2021"
+ [dependencies]
+ serde = "1"
++reqwest = "0.12"
+ tokio = "1"
+diff --git a/src/api.rs b/src/api.rs
+index 1111111..2222222 100644
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -10,6 +10,6 @@ use crate::model::User;
+ 
+ /// Look up a user.
+-pub fn find_user(id: u32) -> Option<User> {
++pub fn find_user(id: u64) -> Option<User> {
+     let users = load();
+     users.into_iter().find(|u| u.id == id)
+ }
+diff --git a/src/handler.go b/src/handler.go
+index 1111111..2222222 100644
+--- a/src/handler.go
++++ b/src/handler.go
+@@ -20,6 +20,3 @@ func handle(w http.ResponseWriter, r *http.Request) {
+ 	body, err := read(r)
+-	if err != nil {
+-		return
+-	}
+ 	process(body)
+ }
+diff --git a/web/list.ts b/web/list.ts
+index 1111111..2222222 100644
+--- a/web/list.ts
++++ b/web/list.ts
+@@ -3,4 +3,4 @@ function render(items: Item[]) {
+   const out: string[] = [];
+-  for (const item of items) {
++  for (const item of items.filter((i) => i.visible)) {
+     out.push(item.name);
+   }
+diff --git a/app/format.py b/app/format.py
+index 1111111..2222222 100644
+--- a/app/format.py
++++ b/app/format.py
+@@ -1,3 +1,3 @@
+-# Format a value.
+-def _fmt(x):
++# Format a value for display.
++def _fmt( x ):
+     return str(x)
+diff --git a/README.md b/README.md
+index 1111111..2222222 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,2 @@
+ # Project
+-Some text.
++Some better text.

@@ -1,0 +1,69 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..958ffbc
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,52 @@
++name: CI
++on:
++  push:
++    branches: [main]
++  pull_request:
++permissions:
++  contents: read
++jobs:
++  lint:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v5
++      - name: Install toolchain
++        uses: dtolnay/rust-toolchain@stable
++        with:
++          components: clippy, rustfmt
++      - name: Format
++        run: cargo fmt --check
++      - name: Clippy
++        run: cargo clippy --all-targets -- -D warnings
++  test:
++    needs: lint
++    strategy:
++      matrix:
++        os: [ubuntu-latest, macos-latest]
++    runs-on: ${{ matrix.os }}
++    steps:
++      - uses: actions/checkout@v5
++      - name: Cache
++        uses: actions/cache@v4
++        with:
++          path: target
++          key: ${{ runner.os }}-cargo
++      - name: Test
++        run: |
++          cargo test --all
++          cargo test --doc
++  release:
++    if: github.ref == 'refs/heads/main'
++    needs: [lint, test]
++    runs-on: ubuntu-latest
++    permissions:
++      contents: write
++    steps:
++      - uses: actions/checkout@v5
++      - name: Build
++        run: cargo build --release
++      - name: Upload
++        uses: actions/upload-artifact@v4
++        with:
++          name: binary
++          path: target/release/app
+diff --git a/.github/workflows/deps.yml b/.github/workflows/deps.yml
+index 1d7ef88..a244baa 100644
+--- a/.github/workflows/deps.yml
++++ b/.github/workflows/deps.yml
+@@ -4,5 +4,5 @@ jobs:
+   audit:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v4
++      - uses: actions/checkout@v5
+       - run: cargo audit
