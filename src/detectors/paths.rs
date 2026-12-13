@@ -251,7 +251,7 @@ fn is_dependency_manifest(p: &PathParts) -> bool {
 }
 
 fn is_dependency_lockfile(p: &PathParts) -> bool {
-    const FILES: [&str; 14] = [
+    const FILES: [&str; 20] = [
         "cargo.lock",
         "package-lock.json",
         "npm-shrinkwrap.json",
@@ -266,6 +266,12 @@ fn is_dependency_lockfile(p: &PathParts) -> bool {
         "gemfile.lock",
         "composer.lock",
         "flake.lock",
+        "podfile.lock",
+        "mix.lock",
+        "pubspec.lock",
+        "packages.lock.json",
+        "gradle.lockfile",
+        "package.resolved",
     ];
     FILES.contains(&p.name.as_str())
 }
@@ -362,6 +368,12 @@ mod tests {
             "bun.lock",
             "bun.lockb",
             "web/package-lock.json",
+            "Podfile.lock",
+            "mix.lock",
+            "pubspec.lock",
+            "packages.lock.json",
+            "gradle.lockfile",
+            "Package.resolved",
         ] {
             assert!(is_lockfile(p), "{p}");
             let sigs = signals(p);
