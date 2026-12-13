@@ -1,16 +1,19 @@
 //! Pass 3: opt-in LLM behavioral summary of the report.
 //!
 //! Off unless a provider is configured. The prompt is built only from the
-//! Pass 1 + Pass 2 report; the answer is strict JSON that is validated and
+//! Pass 1 + Pass 2 report and, with a repository, unchanged checkout code
+//! around hunks; the answer is strict JSON that is validated and
 //! grounded in the report's file paths.
 
 pub mod config;
+mod context;
 mod http;
 pub mod prompt;
 pub mod providers;
 pub mod summary;
 
 use std::fmt;
+use std::path::Path;
 
 use crate::score::Report;
 use config::LlmConfig;
@@ -47,9 +50,14 @@ impl fmt::Display for LlmError {
 
 impl std::error::Error for LlmError {}
 
-/// Summarize the report with the configured provider over HTTP.
-pub fn summarize(report: &Report, config: &LlmConfig) -> Result<LlmSummary, LlmError> {
-    summarize_with(&HttpProvider::new(config), report, config)
+/// Summarize the report with the configured provider over HTTP. With
+/// `repo`, the prompt also holds unchanged code around hunks.
+pub fn summarize(
+    report: &Report,
+    config: &LlmConfig,
+    repo: Option<&Path>,
+) -> Result<LlmSummary, LlmError> {
+    summarize_with(&HttpProvider::new(config), report, config, repo)
 }
 
 /// Summarize the report with any provider.
@@ -57,8 +65,9 @@ pub fn summarize_with(
     provider: &dyn LlmProvider,
     report: &Report,
     config: &LlmConfig,
+    repo: Option<&Path>,
 ) -> Result<LlmSummary, LlmError> {
-    let user = prompt::user_prompt(report);
+    let user = prompt::user_prompt(report, repo);
     let text = provider.complete(prompt::SYSTEM_PROMPT, &user)?;
     let files: Vec<summary::KnownFile<'_>> = report
         .files
