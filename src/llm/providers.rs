@@ -7,7 +7,7 @@ use super::config::{Header, LlmConfig, ProviderKind};
 use super::http::HttpClient;
 
 /// Largest answer the model may write, where the API needs a limit.
-const MAX_OUTPUT_TOKENS: u32 = 1024;
+const MAX_OUTPUT_TOKENS: u32 = 4096;
 
 /// A chat model that answers one system + user prompt with text.
 pub trait LlmProvider {
@@ -21,6 +21,8 @@ trait Wire {
     fn body(&self, model: &str, system: &str, user: &str) -> Value;
     /// Answer text, or `None` if the response has no text.
     fn text(&self, response: &Value) -> Option<String>;
+    /// Whether the provider stopped because it hit its output token limit.
+    fn truncated(&self, response: &Value) -> bool;
 }
 
 /// OpenAI Chat Completions: `POST <base>/chat/completions`.
@@ -45,7 +47,12 @@ impl Wire for OpenAiChat {
     fn text(&self, r: &Value) -> Option<String> {
         r["choices"][0]["message"]["content"]
             .as_str()
+            .filter(|t| !t.trim().is_empty())
             .map(str::to_string)
+    }
+
+    fn truncated(&self, r: &Value) -> bool {
+        r["choices"][0]["finish_reason"].as_str() == Some("length")
     }
 }
 
@@ -75,6 +82,10 @@ impl Wire for OpenAiResponses {
                 .filter_map(|c| c["text"].as_str()),
         )
     }
+
+    fn truncated(&self, r: &Value) -> bool {
+        r["status"].as_str() == Some("incomplete")
+    }
 }
 
 /// Anthropic Messages: `POST <base>/v1/messages`. A base that already ends
@@ -102,8 +113,13 @@ impl Wire for AnthropicMessages {
             r["content"]
                 .as_array()?
                 .iter()
+                .filter(|c| matches!(c["type"].as_str(), Some("text") | None))
                 .filter_map(|c| c["text"].as_str()),
         )
+    }
+
+    fn truncated(&self, r: &Value) -> bool {
+        r["stop_reason"].as_str() == Some("max_tokens")
     }
 }
 
@@ -137,6 +153,10 @@ impl Wire for GeminiGenerate {
                 .filter(|p| p["thought"].as_bool() != Some(true))
                 .filter_map(|p| p["text"].as_str()),
         )
+    }
+
+    fn truncated(&self, r: &Value) -> bool {
+        r["candidates"][0]["finishReason"].as_str() == Some("MAX_TOKENS")
     }
 }
 
@@ -176,12 +196,19 @@ impl LlmProvider for HttpProvider {
     fn complete(&self, system: &str, user: &str) -> Result<String, LlmError> {
         let body = self.wire.body(&self.model, system, user);
         let response = self.client.post_json(&self.url, &self.headers, &body)?;
-        self.wire.text(&response).ok_or_else(|| {
-            LlmError::response(format!(
-                "no answer text in response from {}",
-                super::http::origin(&self.url)
-            ))
-        })
+        let origin = super::http::origin(&self.url);
+        match (self.wire.text(&response), self.wire.truncated(&response)) {
+            (Some(text), false) => Ok(text),
+            (Some(_), true) => Err(LlmError::response(format!(
+                "response from {origin} was truncated at max_tokens"
+            ))),
+            (None, true) => Err(LlmError::response(format!(
+                "response from {origin} was truncated at max_tokens before emitting answer text"
+            ))),
+            (None, false) => Err(LlmError::response(format!(
+                "no answer text in response from {origin}"
+            ))),
+        }
     }
 }
 
@@ -244,10 +271,34 @@ mod tests {
         assert!(chat.get("temperature").is_none(), "{chat}");
         let anthropic = AnthropicMessages.body("claude", "s", "u");
         assert!(anthropic.get("temperature").is_none(), "{anthropic}");
+        assert_eq!(anthropic["max_tokens"], 4096);
+        let gemini = GeminiGenerate.body("gemini-2.0-flash", "s", "u");
+        assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 4096);
         assert_eq!(OpenAiResponses.body("m", "s", "u")["store"], false);
         // Empty `output_text` falls back to the output parts.
         let r = json!({"output_text": "  ", "output": [{"content": [{"text": "{}"}]}]});
         assert_eq!(OpenAiResponses.text(&r).as_deref(), Some("{}"));
+        // Empty OpenAI Chat content returns None.
+        assert_eq!(
+            OpenAiChat.text(&json!({"choices": [{"message": {"content": "   "}}]})),
+            None
+        );
+        // Anthropic thinking and non-text blocks are skipped.
+        let r = json!({"content": [
+            {"type": "thinking", "thinking": "Let me think..."},
+            {"type": "thinking", "text": "ignored even if text present"},
+            {"type": "tool_use", "text": "ignored"},
+            {"type": "text", "text": "{\"a\":1}"}
+        ]});
+        assert_eq!(AnthropicMessages.text(&r).as_deref(), Some("{\"a\":1}"));
+        assert_eq!(
+            AnthropicMessages
+                .text(&json!({"content": [{"text": "untyped"}]}))
+                .as_deref(),
+            Some("untyped")
+        );
+        let only_thinking = json!({"content": [{"type": "thinking", "thinking": "x"}]});
+        assert_eq!(AnthropicMessages.text(&only_thinking), None);
         // Gemini thought parts are skipped.
         let r = json!({"candidates": [{"content": {"parts": [
             {"text": "Let me think...", "thought": true},
@@ -257,5 +308,20 @@ mod tests {
         let only_thought =
             json!({"candidates": [{"content": {"parts": [{"text": "x", "thought": true}]}}]});
         assert_eq!(GeminiGenerate.text(&only_thought), None);
+    }
+
+    #[test]
+    fn detects_truncation_stop_reasons() {
+        assert!(AnthropicMessages.truncated(&json!({"stop_reason": "max_tokens"})));
+        assert!(!AnthropicMessages.truncated(&json!({"stop_reason": "end_turn"})));
+
+        assert!(OpenAiChat.truncated(&json!({"choices": [{"finish_reason": "length"}]})));
+        assert!(!OpenAiChat.truncated(&json!({"choices": [{"finish_reason": "stop"}]})));
+
+        assert!(OpenAiResponses.truncated(&json!({"status": "incomplete"})));
+        assert!(!OpenAiResponses.truncated(&json!({"status": "completed"})));
+
+        assert!(GeminiGenerate.truncated(&json!({"candidates": [{"finishReason": "MAX_TOKENS"}]})));
+        assert!(!GeminiGenerate.truncated(&json!({"candidates": [{"finishReason": "STOP"}]})));
     }
 }
