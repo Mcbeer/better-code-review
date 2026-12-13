@@ -77,6 +77,11 @@ fn report() -> Report {
     Scorer::new(vec![]).score(&parse(diff).unwrap())
 }
 
+/// Summarize without a repository.
+fn summarize(report: &Report, config: &LlmConfig) -> Result<LlmSummary, LlmError> {
+    super::summarize(report, config, None)
+}
+
 fn config(provider: &str, endpoint: &str, auth: Option<&str>) -> LlmConfig {
     let opts = LlmOptions {
         provider: Some(provider.into()),

@@ -119,7 +119,7 @@ fn run(mut args: Args) -> Result<String, Box<dyn std::error::Error>> {
     let mut report = default_scorer(repo.as_deref(), &args.coverage)?.score(&files);
     if let Some(config) = &llm {
         // The summary is optional: an LLM failure is a warning, not an error.
-        match llm::summarize(&report, config) {
+        match llm::summarize(&report, config, repo.as_deref()) {
             Ok(summary) => report.llm_summary = Some(summary),
             Err(e) => eprintln!("warning: LLM summary skipped: {e}"),
         }
