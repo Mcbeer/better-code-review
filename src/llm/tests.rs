@@ -159,7 +159,7 @@ fn anthropic_custom_gateway_uses_bearer() {
     assert_eq!(req.header("x-api-key"), None);
     assert_eq!(req.header("anthropic-version"), Some("2023-06-01"));
     assert_eq!(req.body["model"], "model-1");
-    assert_eq!(req.body["max_tokens"], 1024);
+    assert_eq!(req.body["max_tokens"], 4096);
     assert_eq!(req.body["system"], prompt::SYSTEM_PROMPT);
     assert_eq!(req.body["messages"][0]["role"], "user");
     check_summary(&s, "anthropic");
@@ -196,6 +196,7 @@ fn gemini_generate_content() {
     );
     assert_eq!(req.body["contents"][0]["role"], "user");
     assert_eq!(req.body["generationConfig"]["temperature"], 0);
+    assert_eq!(req.body["generationConfig"]["maxOutputTokens"], 4096);
     check_summary(&s, "gemini");
 }
 
@@ -338,4 +339,85 @@ fn gemini_skips_thought_parts() {
     let s = summarize(&report(), &cfg).unwrap();
     server.join().unwrap();
     check_summary(&s, "gemini");
+}
+
+#[test]
+fn anthropic_skips_thinking_blocks() {
+    let response = serde_json::json!({
+        "stop_reason": "end_turn",
+        "content": [
+            {"type": "thinking", "thinking": "Analyzing the diff {not json"},
+            {"type": "text", "text": ANSWER}
+        ]
+    });
+    let (base, server) = serve(200, response.to_string());
+    let cfg = config("anthropic", &format!("{base}/anthropic"), None);
+    let s = summarize(&report(), &cfg).unwrap();
+    server.join().unwrap();
+    check_summary(&s, "anthropic");
+}
+
+#[test]
+fn anthropic_thinking_only_max_tokens_reports_truncation_without_leaks() {
+    let token = "secret-path-token";
+    let response = serde_json::json!({
+        "stop_reason": "max_tokens",
+        "content": [
+            {"type": "thinking", "thinking": "private reasoning sk-test-secret \u{1b}[31m"}
+        ]
+    });
+    let (base, server) = serve(200, response.to_string());
+    let cfg = config("anthropic", &format!("{base}/{token}/anthropic"), None);
+    let e = summarize(&report(), &cfg).unwrap_err().to_string();
+    server.join().unwrap();
+    assert!(e.starts_with("response from http://127.0.0.1:"), "{e}");
+    assert!(
+        e.ends_with("was truncated at max_tokens before emitting answer text"),
+        "{e}"
+    );
+    for leak in [token, "/anthropic", "private reasoning", "sk-test-secret"] {
+        assert!(!e.contains(leak), "{leak} leaked: {e:?}");
+    }
+    assert!(!e.chars().any(char::is_control), "control char: {e:?}");
+}
+
+#[test]
+fn provider_truncation_stop_reasons_return_clear_error() {
+    let cases = [
+        (
+            "openai",
+            serde_json::json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": ""}}]}),
+            "was truncated at max_tokens before emitting answer text",
+        ),
+        (
+            "openai-responses",
+            serde_json::json!({"status": "incomplete", "output": []}),
+            "was truncated at max_tokens before emitting answer text",
+        ),
+        (
+            "gemini",
+            serde_json::json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "reasoning", "thought": true}]}}]}),
+            "was truncated at max_tokens before emitting answer text",
+        ),
+        (
+            "anthropic",
+            serde_json::json!({"stop_reason": "max_tokens", "content": [{"type": "text", "text": "{\"overview\": \"cut"}]}),
+            "was truncated at max_tokens",
+        ),
+    ];
+    for (provider, body, suffix) in cases {
+        let (base, server) = serve(200, body.to_string());
+        let cfg = config(provider, &format!("{base}/secret-path"), None);
+        let e = summarize(&report(), &cfg).unwrap_err().to_string();
+        server.join().unwrap();
+        assert!(
+            e.starts_with("response from http://127.0.0.1:"),
+            "{provider}: {e}"
+        );
+        assert!(e.ends_with(suffix), "{provider}: {e}");
+        assert!(
+            !e.contains("secret-path") && !e.contains("reasoning") && !e.contains("cut"),
+            "{provider}: {e}"
+        );
+    }
 }
