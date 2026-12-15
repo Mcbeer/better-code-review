@@ -108,20 +108,13 @@ fn high_file(out: &mut String, f: &FileReport, link_base: Option<&str>, shown_in
         return;
     }
     let mut budget = MAX_PATCH_LINES;
-    let mut capped = false;
-    for (i, h) in shown_hunks(f).enumerate() {
+    let mut hidden = 0;
+    for h in ranked_hunks(f) {
         let in_ai = shown_in_ai.contains(&(f.path.as_str(), h.index));
-        if capped && !in_ai {
-            continue;
-        }
-        let lines = if in_ai { 0 } else { h.patch.lines().count() };
-        if lines > budget {
-            let rest = shown_hunks(f)
-                .skip(i)
-                .filter(|h| !shown_in_ai.contains(&(f.path.as_str(), h.index)))
-                .count();
-            let _ = writeln!(out, "_{rest} more hunk(s) not shown._\n");
-            capped = true;
+        let lines = h.patch.lines().count();
+        // A preview needs the `@@` header and at least one change line.
+        if !in_ai && lines > budget && budget < 2 {
+            hidden += 1;
             continue;
         }
         if !h.reasons.is_empty() {
@@ -136,9 +129,24 @@ fn high_file(out: &mut String, f: &FileReport, link_base: Option<&str>, shown_in
             );
             continue;
         }
-        budget -= lines;
-        let fence = fence_for(&h.patch);
-        let _ = writeln!(out, "{fence}diff\n{}\n{fence}\n", h.patch);
+        let take = lines.min(budget);
+        budget -= take;
+        if take == lines {
+            let fence = fence_for(&h.patch);
+            let _ = writeln!(out, "{fence}diff\n{}\n{fence}\n", h.patch);
+        } else {
+            let preview: Vec<&str> = h.patch.lines().take(take).collect();
+            let preview = preview.join("\n");
+            let fence = fence_for(&preview);
+            let _ = writeln!(
+                out,
+                "{fence}diff\n{preview}\n{fence}\n\n_... (truncated, {} more lines)_\n",
+                lines - take
+            );
+        }
+    }
+    if hidden > 0 {
+        let _ = writeln!(out, "_{hidden} more hunk(s) not shown._\n");
     }
 }
 
@@ -452,6 +460,13 @@ fn shown_hunks(f: &FileReport) -> impl Iterator<Item = &HunkReport> {
     let is_risky = |h: &HunkReport| h.score > 0 || h.reasons.iter().any(|r| r.hard);
     let any_risky = f.hunks.iter().any(is_risky);
     f.hunks.iter().filter(move |h| !any_risky || is_risky(h))
+}
+
+/// [`shown_hunks`] by score, highest first; ties keep diff order.
+fn ranked_hunks(f: &FileReport) -> Vec<&HunkReport> {
+    let mut hunks: Vec<&HunkReport> = shown_hunks(f).collect();
+    hunks.sort_by(|a, b| b.score.cmp(&a.score).then(a.index.cmp(&b.index)));
+    hunks
 }
 
 fn summary_line(f: &FileReport, link_base: Option<&str>) -> String {
@@ -864,21 +879,100 @@ mod tests {
             format!("@@ -{start},0 +{start},150 @@\n{body}")
         };
         let diff = format!(
-            "--- a/h.rs\n+++ b/h.rs\n{}{}@@ -900 +1200 @@\n-old\n+new\n",
+            "--- a/h.rs\n+++ b/h.rs\n{}{}{}@@ -900 +1200 @@\n-old\n+new\n",
             big(1),
-            big(400)
+            big(400),
+            big(700)
         );
         let mut r = Scorer::new(vec![Box::new(High)]).score(&parse(&diff).unwrap());
         r.llm_summary = ai(vec![change(&[], &["h.rs:L1200"])], vec![]);
         let md = render(&r, None);
         let high = &md[md.find("### High risk").unwrap()..];
-        assert_eq!(high.matches("```diff").count(), 1, "{high}");
+        // Hunk 1 in full (151 lines), hunk 2 as a 49-line preview, hunk 3 hidden.
+        assert_eq!(high.matches("```diff").count(), 2, "{high}");
+        assert_eq!(high.matches("\n+y").count(), 150 + 48, "{high}");
+        assert!(
+            high.contains("+y47\n```\n\n_... (truncated, 102 more lines)_\n"),
+            "{high}"
+        );
         assert!(high.contains("_1 more hunk(s) not shown._\n"), "{high}");
         assert!(
             high.contains("_Diff of hunk `@@ -900 +1200 @@` is shown in the AI summary above._"),
             "{high}"
         );
         assert_eq!(high.matches("more hunk(s) not shown").count(), 1, "{high}");
+    }
+
+    #[test]
+    fn single_oversized_high_hunk_renders_truncated_preview() {
+        struct High;
+        impl Detector for High {
+            fn detect(&self, _: &FileDiff) -> Vec<Signal> {
+                vec![Signal::file("t", 85, "risky")]
+            }
+        }
+        let body: String = (0..400).map(|i| format!("+z{i} ```\n")).collect();
+        let diff = format!("--- /dev/null\n+++ b/ctx.rs\n@@ -0,0 +1,400 @@\n{body}");
+        let r = Scorer::new(vec![Box::new(High)]).score(&parse(&diff).unwrap());
+        let md = render(&r, None);
+        let high = &md[md.find("### High risk").unwrap()..];
+        assert!(
+            high.contains("````diff\n@@ -0,0 +1,400 @@\n+z0 ```\n"),
+            "{high}"
+        );
+        assert_eq!(high.matches("\n+z").count(), MAX_PATCH_LINES - 1, "{high}");
+        assert!(
+            high.contains("+z198 ```\n````\n\n_... (truncated, 201 more lines)_\n"),
+            "{high}"
+        );
+        assert!(!high.contains("not shown"), "{high}");
+    }
+
+    #[test]
+    fn one_line_budget_hides_hunk_instead_of_header_only_preview() {
+        struct High;
+        impl Detector for High {
+            fn detect(&self, _: &FileDiff) -> Vec<Signal> {
+                vec![Signal::file("t", 60, "risky")]
+            }
+        }
+        // First hunk: header + 198 lines = 199, leaving a budget of 1.
+        let body: String = (0..198).map(|i| format!("+v{i}\n")).collect();
+        let diff = format!(
+            "--- a/h.rs\n+++ b/h.rs\n@@ -1,0 +1,198 @@\n{body}@@ -500 +700 @@\n-old\n+new\n"
+        );
+        let r = Scorer::new(vec![Box::new(High)]).score(&parse(&diff).unwrap());
+        let md = render(&r, None);
+        let high = &md[md.find("### High risk").unwrap()..];
+        assert_eq!(high.matches("```diff").count(), 1, "{high}");
+        assert!(!high.contains("@@ -500 +700 @@"), "{high}");
+        assert!(!high.contains("truncated"), "{high}");
+        assert!(high.contains("_1 more hunk(s) not shown._\n"), "{high}");
+    }
+
+    #[test]
+    fn riskiest_high_hunk_renders_first() {
+        struct ByHunk;
+        impl Detector for ByHunk {
+            fn detect(&self, _: &FileDiff) -> Vec<Signal> {
+                vec![
+                    Signal::file("t", 10, "minor").in_hunk(0),
+                    Signal::file("t", 70, "deleted guard").in_hunk(1),
+                ]
+            }
+        }
+        let body: String = (0..199).map(|i| format!("+w{i}\n")).collect();
+        let diff = format!(
+            "--- a/h.rs\n+++ b/h.rs\n@@ -1,0 +1,199 @@\n{body}@@ -500 +700 @@\n-old\n+new\n"
+        );
+        let r = Scorer::new(vec![Box::new(ByHunk)]).score(&parse(&diff).unwrap());
+        let md = render(&r, None);
+        let high = &md[md.find("### High risk").unwrap()..];
+        let risky = high.find("@@ -500 +700 @@\n-old").expect(high);
+        let minor = high.find("@@ -1,0 +1,199 @@\n+w0").expect(high);
+        assert!(risky < minor, "{high}");
+        // The minor hunk gets the rest of the budget as a preview.
+        assert!(high.contains("_... (truncated, 3 more lines)_"), "{high}");
     }
 
     #[test]
