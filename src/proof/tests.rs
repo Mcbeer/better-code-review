@@ -35,6 +35,7 @@ fn non_production_files_are_not_applicable() {
         "src/a_test.go",
         "web/a.test.ts",
         "tests/it.rs",
+        "src/llm/tests.rs",
         "Cargo.toml",
     ]
     .iter()

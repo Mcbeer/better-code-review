@@ -90,7 +90,7 @@ pub fn is_test_file(path: &str) -> bool {
     if p.has_dir(&["tests", "test", "__tests__"]) {
         return true;
     }
-    if p.name.ends_with("_test.go") {
+    if p.name.ends_with("_test.go") || p.name == "tests.rs" {
         return true;
     }
     let Some((stem, ext)) = p.name.rsplit_once('.') else {
@@ -414,6 +414,11 @@ mod tests {
             "crates/core/tests/integration.rs",
             "test/smoke.rs",
             "pkg/test/fixture.go",
+            // Rust test submodules
+            "src/tests.rs",
+            "src/llm/tests.rs",
+            "src/cost/Tests.rs",
+            "tests.rs",
         ] {
             assert!(is_test_file(p), "expected test file: {p}");
         }
@@ -428,7 +433,8 @@ mod tests {
             "src/protest.ts",
             "src/inspect.js",
             "src/test.rs",
-            "src/tests.rs",
+            "src/attests.rs",
+            "src/tests.rs.orig",
             "src/test.ts",
             "src/spec.js",
             "src/testing/helper.go",

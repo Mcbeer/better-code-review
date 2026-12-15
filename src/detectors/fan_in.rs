@@ -280,6 +280,18 @@ mod tests {
     }
 
     #[test]
+    fn rust_tests_submodule_has_no_fan_in_and_does_not_count() {
+        let mut sources = importers(27, "mod tests;");
+        sources.push(("src/cost/tests.rs".into(), "use crate::llm;\n".into()));
+        sources.extend((0..3).map(|i| (format!("src/a{i}.rs"), "use crate::llm;\n".into())));
+        let d = FanInDetector::from_sources(sources);
+        assert!(d.detect(&file("src/llm/tests.rs")).is_empty());
+        // `src/cost/tests.rs` is not an importer of `llm`.
+        let s = d.detect(&file("src/llm/mod.rs"));
+        assert!(s[0].reason.contains("3 files"), "{}", s[0].reason);
+    }
+
+    #[test]
     fn scan_skips_test_files() {
         let root = std::env::temp_dir().join(format!("bcr-fanin-tests-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);

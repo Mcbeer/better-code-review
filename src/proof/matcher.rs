@@ -495,6 +495,9 @@ mod tests {
             ("web/foo.test.ts", "web/foobar.ts"),
             ("app/test_foo.py", "app/foo.go"),
             ("web/foo.ts", "web/foo.ts"),
+            // A `tests.rs` submodule is not named after its siblings.
+            ("src/tests.rs", "src/auth.rs"),
+            ("src/llm/tests.rs", "src/llm/mod.rs"),
         ] {
             assert!(!is_named_test_for(test, prod), "{test} -> {prod}");
         }
@@ -575,6 +578,8 @@ mod tests {
                 "src/billing.py",
                 false,
             ),
+            // A `tests.rs` submodule that does not import the module.
+            ("src/tests.rs", "use super::*;", "src/auth.rs", false),
         ] {
             assert_eq!(refs(test, text, prod), expected, "{test}: {text} -> {prod}");
         }
@@ -591,6 +596,20 @@ mod tests {
         let tests = DiffTests::new(&files).matching(&files[0], None);
         assert_eq!(tests.len(), 1, "{tests:?}");
         assert_eq!(tests[0].path, "web/login.test.ts");
+    }
+
+    #[test]
+    fn sibling_tests_rs_without_import_is_not_proof() {
+        let diff = [
+            added("src/auth.rs", &["pub fn check() -> bool { true }"]),
+            added(
+                "src/tests.rs",
+                &["use super::*;", "#[test]", "fn other() {}"],
+            ),
+        ]
+        .concat();
+        let files = parse(&diff).unwrap();
+        assert!(DiffTests::new(&files).matching(&files[0], None).is_empty());
     }
 
     #[test]

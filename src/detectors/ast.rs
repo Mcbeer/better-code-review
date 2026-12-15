@@ -935,6 +935,10 @@ mod tests {
                 "tests/integration.rs",
                 "@@ -1,3 +1,2 @@\n pub fn helper() {\n-    assert!(true);\n }\n",
             ),
+            (
+                "src/llm/tests.rs",
+                "@@ -1,3 +1,2 @@\n pub fn helper() {\n-    if ok { return; }\n }\n",
+            ),
         ];
         for (path, body) in cases {
             assert!(
