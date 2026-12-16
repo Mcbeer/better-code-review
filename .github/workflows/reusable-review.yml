@@ -1,0 +1,340 @@
+name: Reusable Code Review
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release tag of better-code-review to download (e.g. v0.1.0)'
+        required: true
+        type: string
+      release-repo:
+        description: 'GitHub repository hosting release binaries (owner/repo)'
+        required: false
+        type: string
+        default: 'Mcbeer/better-code-review'
+      sha256:
+        description: 'Optional pinned SHA-256 hex digest of the Linux musl tarball (recommended when passing secrets)'
+        required: false
+        type: string
+        default: ''
+      coverage-artifact:
+        description: 'Optional workflow artifact name containing a coverage report'
+        required: false
+        type: string
+        default: ''
+      coverage-file:
+        description: 'Relative path to the coverage report inside coverage-artifact (e.g. lcov.info)'
+        required: false
+        type: string
+        default: ''
+      llm-provider:
+        description: 'Optional LLM provider (openai, openai-responses, anthropic, gemini)'
+        required: false
+        type: string
+        default: ''
+      llm-model:
+        description: 'Optional LLM model name'
+        required: false
+        type: string
+        default: ''
+      llm-endpoint:
+        description: 'Optional LLM API base URL or custom gateway'
+        required: false
+        type: string
+        default: ''
+      llm-auth:
+        description: 'Optional LLM auth mode (auto, bearer, x-api-key, goog-api-key)'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      llm-api-key:
+        description: 'Optional LLM API key for Pass 3 summaries'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    concurrency:
+      group: review-gen-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Validate inputs and download verified binary
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE_REPO: ${{ inputs.release-repo }}
+          PINNED_SHA256: ${{ inputs.sha256 }}
+          COVERAGE_ARTIFACT: ${{ inputs.coverage-artifact }}
+          COVERAGE_FILE: ${{ inputs.coverage-file }}
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::Invalid version '${VERSION}': expected semver tag like v0.1.0."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || "$RELEASE_REPO" == *".."* ]]; then
+            echo "::error::Invalid release-repo '${RELEASE_REPO}': expected owner/repo."
+            exit 1
+          fi
+          if [[ -n "$PINNED_SHA256" && ! "$PINNED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid sha256 '${PINNED_SHA256}': expected 64 lowercase hex characters."
+            exit 1
+          fi
+          if [[ -n "$COVERAGE_ARTIFACT" || -n "$COVERAGE_FILE" ]]; then
+            if [[ -z "$COVERAGE_ARTIFACT" || -z "$COVERAGE_FILE" ]]; then
+              echo "::error::Both coverage-artifact and coverage-file must be set together."
+              exit 1
+            fi
+            if [[ "$COVERAGE_FILE" == /* || "$COVERAGE_FILE" == *\\* || "$COVERAGE_FILE" == *$'\n'* || "$COVERAGE_FILE" == ".." || "$COVERAGE_FILE" == ../* || "$COVERAGE_FILE" == */.. || "$COVERAGE_FILE" == */../* ]]; then
+              echo "::error::coverage-file must be a relative path without '..' segments."
+              exit 1
+            fi
+          fi
+
+          archive="better-code-review-x86_64-unknown-linux-musl.tar.gz"
+          base_url="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"
+          mkdir -p _bcr_bin
+          curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/${archive}" -o "_bcr_bin/${archive}"
+
+          cd _bcr_bin
+          if [[ -n "$PINNED_SHA256" ]]; then
+            printf '%s  %s\n' "$PINNED_SHA256" "$archive" | sha256sum -c -
+          else
+            curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/SHA256SUMS.txt" -o SHA256SUMS.txt
+            expected="$(awk -v f="$archive" '$0 ~ /^[0-9a-f]{64}  / && substr($0, 67) == f { print }' SHA256SUMS.txt)"
+            if [[ -z "$expected" || "$(printf '%s\n' "$expected" | wc -l)" -ne 1 ]]; then
+              echo "::error::Expected exactly one SHA-256 entry for ${archive} in SHA256SUMS.txt."
+              exit 1
+            fi
+            printf '%s\n' "$expected" | sha256sum -c -
+          fi
+
+          entries="$(tar -tzvf "$archive")"
+          if [[ "$(printf '%s\n' "$entries" | wc -l)" -ne 1 ]]; then
+            echo "::error::Expected exactly one entry in ${archive}."
+            exit 1
+          fi
+          if [[ "$entries" != -* || "$entries" == *" -> "* || "$entries" == *" link to "* ]]; then
+            echo "::error::Archive entry is not a regular file: ${entries}"
+            exit 1
+          fi
+          entry_name="$(printf '%s\n' "$entries" | awk '{ print $NF }')"
+          if [[ "$entry_name" != "better-code-review" && "$entry_name" != "./better-code-review" ]]; then
+            echo "::error::Unexpected archive entry: ${entry_name}"
+            exit 1
+          fi
+
+          mkdir -p extracted
+          tar -xzf "$archive" --no-same-owner -C extracted "$entry_name"
+          if [[ ! -f "extracted/better-code-review" || -L "extracted/better-code-review" ]]; then
+            echo "::error::Extracted better-code-review is not a regular file."
+            exit 1
+          fi
+          chmod 0755 extracted/better-code-review
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr_repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download coverage artifact
+        if: inputs.coverage-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.coverage-artifact }}
+          path: _coverage
+
+      - name: Generate review report
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LINK_BASE: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.head.sha }}
+          COVERAGE_ARTIFACT: ${{ inputs.coverage-artifact }}
+          COVERAGE_FILE: ${{ inputs.coverage-file }}
+          BCR_LLM_PROVIDER: ${{ inputs.llm-provider }}
+          BCR_LLM_MODEL: ${{ inputs.llm-model }}
+          BCR_LLM_ENDPOINT: ${{ inputs.llm-endpoint }}
+          BCR_LLM_AUTH: ${{ inputs.llm-auth }}
+          BCR_LLM_API_KEY: ${{ secrets.llm-api-key }}
+        run: |
+          mkdir -p _report
+          args=(
+            --repo pr_repo
+            --range "${BASE_SHA}...${HEAD_SHA}"
+            --link-base "$LINK_BASE"
+          )
+          if [[ -n "$COVERAGE_ARTIFACT" ]]; then
+            cov_root="$(realpath _coverage)"
+            cov_path="$(realpath -e "_coverage/${COVERAGE_FILE}")"
+            if [[ "$cov_path" != "${cov_root}/"* || ! -f "$cov_path" ]]; then
+              echo "::error::Coverage file not found or escapes artifact directory: ${COVERAGE_FILE}"
+              exit 1
+            fi
+            args+=(--coverage "$cov_path")
+          fi
+          _bcr_bin/extracted/better-code-review "${args[@]}" > _report/report.md
+
+      - name: Upload review report artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: better-code-review-report
+          path: _report/report.md
+          retention-days: 1
+          if-no-files-found: error
+
+  post-comment:
+    needs: review
+    concurrency:
+      group: review-comment-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download review report artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: better-code-review-report
+          path: _report
+
+      - name: Post or update sticky PR comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            const expectedHeadSha = context.payload.pull_request.head.sha;
+
+            async function isCurrentHead() {
+              const { data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number,
+              });
+              if (pr.state !== 'open' || pr.head.sha !== expectedHeadSha) {
+                core.info(
+                  `Skipping comment: PR #${pull_number} is ${pr.state} at ${pr.head.sha} (expected ${expectedHeadSha}).`
+                );
+                return false;
+              }
+              return true;
+            }
+
+            if (!(await isCurrentHead())) {
+              return;
+            }
+
+            const marker = '<!-- better-code-review -->\n';
+            const maxLen = 65000;
+            const notice = '\n\n_(Report truncated to fit GitHub comment size limit.)_';
+
+            function closingFor(openFenceIndent, openFenceLen, openDetails) {
+              let closing = '';
+              if (openFenceLen > 0) {
+                closing += '\n' + openFenceIndent + '`'.repeat(openFenceLen);
+              }
+              if (openDetails > 0) {
+                closing += '\n</details>'.repeat(openDetails);
+              }
+              return closing;
+            }
+
+            function truncateMarkdown(text, limit) {
+              if (text.length <= limit) {
+                return text;
+              }
+              const lines = text.split('\n');
+              const kept = [];
+              let keptLen = 0;
+              let openFenceIndent = '';
+              let openFenceLen = 0;
+              let openDetails = 0;
+
+              for (const line of lines) {
+                let nextFenceIndent = openFenceIndent;
+                let nextFenceLen = openFenceLen;
+                let nextDetails = openDetails;
+
+                if (openFenceLen === 0) {
+                  const openMatch = line.match(/^( {0,3})(`{3,})([^`]*)$/);
+                  if (openMatch) {
+                    nextFenceIndent = openMatch[1];
+                    nextFenceLen = openMatch[2].length;
+                  } else if (/^\s*<details>\s*$/i.test(line)) {
+                    nextDetails += 1;
+                  } else if (/^\s*<\/details>\s*$/i.test(line)) {
+                    nextDetails = Math.max(0, nextDetails - 1);
+                  }
+                } else {
+                  const closeMatch = line.match(/^( {0,3})(`{3,})[ \t]*$/);
+                  if (closeMatch && closeMatch[2].length >= openFenceLen) {
+                    nextFenceIndent = '';
+                    nextFenceLen = 0;
+                  }
+                }
+
+                const nextLen = (kept.length > 0 ? keptLen + 1 : 0) + line.length;
+                const totalLen = nextLen + closingFor(nextFenceIndent, nextFenceLen, nextDetails).length + notice.length;
+                if (totalLen > limit) {
+                  break;
+                }
+
+                kept.push(line);
+                keptLen = nextLen;
+                openFenceIndent = nextFenceIndent;
+                openFenceLen = nextFenceLen;
+                openDetails = nextDetails;
+              }
+
+              return kept.join('\n') + closingFor(openFenceIndent, openFenceLen, openDetails) + notice;
+            }
+
+            const raw = fs.readFileSync('_report/report.md', 'utf8');
+            const body = truncateMarkdown(marker + raw, maxLen);
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: pull_number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) =>
+                c.user &&
+                c.user.login === 'github-actions[bot]' &&
+                typeof c.body === 'string' &&
+                c.body.startsWith('<!-- better-code-review -->')
+            );
+
+            if (!(await isCurrentHead())) {
+              return;
+            }
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pull_number,
+                body,
+              });
+            }
