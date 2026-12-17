@@ -1,0 +1,49 @@
+# better-code-review
+
+Risk-first code review reports for pull requests and local diffs.
+
+## How it works
+
+1. **Pass 1 — Risk & Cost**: Scores every changed file and hunk using static signals (diff size, control-flow complexity, public API changes, fan-in, security patterns, and `CODEOWNERS`).
+2. **Pass 2 — Test Proof**: Maps LCOV, Go coverprofile, or Cobertura XML coverage reports onto changed hunks to highlight untested lines.
+3. **Pass 3 — Opt-in LLM Summary**: Optionally adds a structured reviewer summary via OpenAI, Anthropic, Gemini, or a custom OpenAI-compatible gateway.
+
+## GitHub Actions (reusable workflow)
+
+Add `.github/workflows/review.yml` to any repository:
+
+```yaml
+name: Code Review
+on: [pull_request]
+jobs:
+  review:
+    uses: Mcbeer/better-code-review/.github/workflows/reusable-review.yml@<40-char-commit-sha>
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      version: v0.1.0
+```
+
+- **Optional coverage**: Run your test job first (`needs: [test]`), upload an artifact, and pass `coverage-artifact` and `coverage-file` in `with:`.
+- **Optional LLM summary**: Pass `llm-provider`, `llm-model` (and optionally `llm-endpoint`, `llm-auth`) via repository/environment `vars.*`, and pass `llm-api-key: ${{ secrets.BCR_LLM_API_KEY }}` under `secrets:`.
+- **Security & supply-chain**: Fork PRs and `dependabot[bot]` PRs are skipped automatically. Callers passing `llm-api-key` should pin the reusable workflow to a full 40-char commit SHA and either verify that immutable GitHub Releases are enabled on the publisher's repository (`release-repo`) or pin the tarball digest via `with: sha256`.
+
+## Release binaries
+
+Tagged releases (`v*.*.*`) publish:
+- Statically linked Linux musl binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`).
+- macOS Apple Silicon binaries (`aarch64-apple-darwin`, dynamically linked against standard macOS system libraries).
+
+## Local CLI usage
+
+```sh
+# Review current branch against main
+better-code-review --range main...HEAD
+
+# Include coverage and JSON output
+better-code-review --range main...HEAD --coverage lcov.info --format json
+
+# Pipe a diff from stdin
+git diff main...HEAD | better-code-review
+```
