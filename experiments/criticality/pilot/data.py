@@ -85,11 +85,10 @@ def check_split(cases: list[Case]) -> None:
 
 
 def _changed_lines(diff: str) -> str:
-    return "\n".join(
-        line
-        for line in diff.splitlines()
-        if line[:1] in "+-" and not line.startswith(("+++", "---"))
-    )
+    """`-`/`+` lines inside hunks, split on LF only (also ones that look like headers)."""
+    from .select import _walk  # local import: select imports this module
+
+    return "\n".join(line for kind, line in _walk(diff) if kind == "edit")
 
 
 def synth_diff(path: str, before: str, after: str) -> str:

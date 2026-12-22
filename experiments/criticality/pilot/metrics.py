@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Sequence
 
 
@@ -42,9 +43,14 @@ def auroc(labels: Sequence[bool], scores: Sequence[float]) -> float | None:
 
 
 def pick_threshold(labels: Sequence[bool], scores: Sequence[float]) -> float:
-    """Threshold with the best Youden J (recall - false High rate). Call it on train data only."""
+    """Threshold with the best Youden J (recall - false High rate). Call it on train data only.
+
+    Candidates: flag none, midpoints in ascending order, flag all. The first best J wins,
+    so a tie at J = 0 flags none.
+    """
     values = sorted(set(scores))
-    candidates = [(a + b) / 2 for a, b in zip(values, values[1:])] or values
+    midpoints = [(a + b) / 2 for a, b in zip(values, values[1:])]
+    candidates = [math.nextafter(values[-1], math.inf), *midpoints, values[0]]
     best, best_j = candidates[0], float("-inf")
     for t in candidates:
         s = summarize(labels, [x >= t for x in scores], scores)

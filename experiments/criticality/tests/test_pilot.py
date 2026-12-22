@@ -94,6 +94,23 @@ def test_check_split_rejects_same_change_in_both_splits():
         check_split(cases)
 
 
+@pytest.mark.parametrize("brk", ["\r", "\u2028"])
+def test_check_split_ignores_line_breaks_in_context(brk):
+    cases = _valid()
+    body = "@@ -1,2 +1,2 @@\n{}\n-x = 0\n+x = 1\n"
+    cases[0] = dataclasses.replace(cases[0], diff=body.format(" ctx"))
+    cases[2] = dataclasses.replace(cases[2], diff=body.format(f" c{brk}+tx"))
+    with pytest.raises(ValueError, match="identical change"):
+        check_split(cases)
+
+
+def test_check_split_keeps_edits_that_look_like_headers():
+    cases = _valid()
+    cases[0] = dataclasses.replace(cases[0], diff=synth_diff("train.py", "-- a\n", "++ b\n"))
+    cases[2] = dataclasses.replace(cases[2], diff=synth_diff("heldout.py", "-- a\n", "++ c\n"))
+    check_split(cases)
+
+
 def test_check_split_rejects_one_label_split():
     cases = _valid()
     cases[3] = dataclasses.replace(cases[3], label="critical")
@@ -125,6 +142,17 @@ def test_auroc_ties_and_single_class():
 def test_pick_threshold_separates_train_scores():
     t = pick_threshold([False, False, True, True], [0.1, 0.3, 0.6, 0.8])
     assert 0.3 < t < 0.6
+
+
+@pytest.mark.parametrize("scores", [[0.1, 0.9], [0.5, 0.5]])
+def test_pick_threshold_flags_none_when_no_cut_helps(scores):
+    # Inverted or tied scores: J = -1 or 0 at every cut, J = 0 when nothing is flagged.
+    t = pick_threshold([True, False], scores)
+    assert all(s < t for s in scores)
+
+
+def test_pick_threshold_flags_all_without_routine_cases():
+    assert pick_threshold([True, True], [0.2, 0.7]) == 0.2
 
 
 # --- prediction path ---------------------------------------------------------
