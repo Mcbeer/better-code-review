@@ -1,0 +1,223 @@
+name: Laya Advisory (experimental)
+
+# Opt-in and separate from the review workflow. A caller adds its own job (see
+# experiments/criticality/README.md, "Advisory PR stage"). Do not make it a required
+# check. It runs only trusted code from tool-repo at tool-sha; the PR checkout is
+# data for `git diff` only. No secrets, no PR comment, read-only token. Every step
+# continues on error or timeout; the last step makes failures visible as a warning.
+
+on:
+  workflow_call:
+    inputs:
+      tool-sha:
+        description: 'Full 40-char commit SHA of tool-repo whose experiments/criticality runs the advisory (use the SHA in your uses: line)'
+        required: true
+        type: string
+      tool-repo:
+        description: 'Repository that holds the trusted advisory tool (owner/repo)'
+        required: false
+        type: string
+        default: 'Mcbeer/better-code-review'
+
+permissions:
+  contents: read
+
+jobs:
+  laya-advisory:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    concurrency:
+      group: laya-advisory-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Validate inputs
+        id: inputs
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          TOOL_REPO: ${{ inputs.tool-repo }}
+          TOOL_SHA: ${{ inputs.tool-sha }}
+        run: |
+          if [[ ! "$TOOL_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || "$TOOL_REPO" == *".."* ]]; then
+            echo "::error::Invalid tool-repo: expected owner/repo."
+            exit 1
+          fi
+          if [[ ! "$TOOL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::tool-sha must be a full 40-char lowercase commit SHA."
+            exit 1
+          fi
+
+      - name: Checkout trusted advisory tool
+        id: tool
+        if: steps.inputs.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.tool-repo }}
+          ref: ${{ inputs.tool-sha }}
+          path: _bcr_tool
+          sparse-checkout: experiments/criticality
+          persist-credentials: false
+
+      - name: Checkout PR revision (data only)
+        id: pr
+        if: steps.tool.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr_repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Write PR diff and set up the sheet tool
+        id: setup
+        if: steps.pr.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LAYA_TMP: ${{ runner.temp }}/laya
+        run: |
+          umask 077
+          mkdir -p "$LAYA_TMP"
+          # Data only: no external diff drivers or textconv from the PR.
+          git -C pr_repo -c diff.suppressBlankEmpty=false diff --no-color --no-ext-diff --no-textconv \
+            -U3 --inter-hunk-context=0 --diff-algorithm=myers --src-prefix=a/ --dst-prefix=b/ \
+            "${BASE_SHA}...${HEAD_SHA}" > "$LAYA_TMP/pr.diff"
+          python3 -m venv "$LAYA_TMP/venv"
+          "$LAYA_TMP/venv/bin/pip" install --quiet --disable-pip-version-check --no-input --only-binary=:all: \
+            -c _bcr_tool/experiments/criticality/constraints.txt pyyaml
+
+      - name: Prepare blind feedback sheet
+        id: prepare
+        if: steps.setup.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: _bcr_tool/experiments/criticality
+        env:
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LAYA_TMP: ${{ runner.temp }}/laya
+        run: |
+          "$LAYA_TMP/venv/bin/python" -m pilot.advisory prepare --out "$LAYA_TMP/out" \
+            --diff "$LAYA_TMP/pr.diff" --repository "$REPOSITORY" --pr "$PR_NUMBER" \
+            --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" > "$LAYA_TMP/prepare.json"
+
+      - name: Upload blind feedback sheet
+        id: upload-feedback
+        if: steps.prepare.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: laya-feedback-pr${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/laya/out/feedback/
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Install pinned model packages
+        id: packages
+        if: steps.prepare.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          LAYA_TMP: ${{ runner.temp }}/laya
+        run: |
+          pip=("$LAYA_TMP/venv/bin/pip" install --quiet --disable-pip-version-check --no-input --only-binary=:all:)
+          "${pip[@]}" --index-url https://download.pytorch.org/whl/cpu torch==2.14.0+cpu
+          "${pip[@]}" -c _bcr_tool/experiments/criticality/constraints.txt \
+            laya transformers tokenizers safetensors huggingface-hub numpy
+
+      - name: Fetch pinned Laya model
+        id: fetch
+        if: steps.packages.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: _bcr_tool/experiments/criticality
+        env:
+          HF_HOME: ${{ runner.temp }}/laya/hf
+          LAYA_TMP: ${{ runner.temp }}/laya
+        run: |
+          "$LAYA_TMP/venv/bin/python" -m pilot.advisory fetch > /dev/null
+
+      - name: Run Laya offline in an isolated network namespace
+        id: predict
+        if: steps.fetch.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        working-directory: _bcr_tool/experiments/criticality
+        env:
+          LAYA_TMP: ${{ runner.temp }}/laya
+        run: |
+          # Root only creates the namespace; Python runs as the runner user. The
+          # redirect stays with the runner user on purpose.
+          # shellcheck disable=SC2024
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups -- \
+            env -i PATH=/usr/bin:/bin HOME="$HOME" HF_HOME="$LAYA_TMP/hf" HF_HUB_OFFLINE=1 \
+            "$LAYA_TMP/venv/bin/python" -m pilot.advisory predict --out "$LAYA_TMP/out" \
+            > "$LAYA_TMP/predict.json"
+
+      - name: Upload advisory predictions
+        id: upload-predictions
+        if: steps.predict.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: laya-advisory-predictions-pr${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/laya/out/predictions/
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Report advisory status (counts only, best effort)
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          OUTCOMES: >-
+            inputs=${{ steps.inputs.outcome }}
+            tool=${{ steps.tool.outcome }}
+            pr=${{ steps.pr.outcome }}
+            setup=${{ steps.setup.outcome }}
+            prepare=${{ steps.prepare.outcome }}
+            upload-feedback=${{ steps.upload-feedback.outcome }}
+            packages=${{ steps.packages.outcome }}
+            fetch=${{ steps.fetch.outcome }}
+            predict=${{ steps.predict.outcome }}
+            upload-predictions=${{ steps.upload-predictions.outcome }}
+          LAYA_TMP: ${{ runner.temp }}/laya
+        run: |
+          set +e
+          failed=""
+          for kv in $OUTCOMES; do
+            [[ "${kv#*=}" == success ]] || failed+=" ${kv}"
+          done
+          if [[ -n "$failed" ]]; then
+            echo "::warning title=Laya advisory::Advisory stage did not complete (${failed# }). Review output is unchanged."
+          fi
+          counts() { jq -c '{items, skipped_files, errors} | with_entries(select(.value != null))' "$1" 2>/dev/null || echo n/a; }
+          {
+            echo "### Laya advisory (experimental, not calibrated)"
+            echo "Advisory only. The review report, risk scores and gates are unchanged."
+            echo "- feedback sheet: $(counts "$LAYA_TMP/prepare.json")"
+            echo "- predictions: $(counts "$LAYA_TMP/predict.json")"
+            echo "- artifacts expire after 7 days; export labels before then."
+            [[ -z "$failed" ]] || echo "- not completed:${failed}"
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+          exit 0

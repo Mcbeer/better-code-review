@@ -1,11 +1,14 @@
-//! Path-based risk rules: hard rules (High) and dependency lockfiles (Medium).
+//! Path-based risk rules. All are soft signals: a path alone gives Medium,
+//! never High. A file reaches High only when other signals add to the
+//! path weight, or when a content detector gives a hard signal.
 
 use super::Detector;
 use crate::diff::FileDiff;
 use crate::signal::{Signal, code};
 
 const NAME: &str = "hard-path";
-const WEIGHT: u32 = 100;
+/// Sensitive path weight: Medium alone, below [`crate::signal::Tier::HIGH_THRESHOLD`].
+const WEIGHT: u32 = 30;
 const LOCKFILE_NAME: &str = "lockfile";
 const LOCKFILE_WEIGHT: u32 = 25;
 
@@ -13,7 +16,6 @@ const LOCKFILE_WEIGHT: u32 = 25;
 struct Rule {
     detector: &'static str,
     weight: u32,
-    hard: bool,
     reason: &'static str,
     matches: fn(&PathParts) -> bool,
 }
@@ -22,65 +24,71 @@ const RULES: &[Rule] = &[
     Rule {
         detector: NAME,
         weight: WEIGHT,
-        hard: true,
         reason: "database migration",
         matches: is_migration,
     },
     Rule {
         detector: NAME,
         weight: WEIGHT,
-        hard: true,
         reason: "CI/CD pipeline configuration",
         matches: is_ci,
     },
     Rule {
         detector: NAME,
         weight: WEIGHT,
-        hard: true,
         reason: "auth/security/permission code",
         matches: is_security,
     },
     Rule {
         detector: NAME,
         weight: WEIGHT,
-        hard: true,
         reason: "infrastructure (Docker/Terraform/Kubernetes)",
         matches: is_infra,
     },
     Rule {
         detector: NAME,
         weight: WEIGHT,
-        hard: true,
         reason: "dependency manifest",
         matches: is_dependency_manifest,
     },
     Rule {
         detector: LOCKFILE_NAME,
         weight: LOCKFILE_WEIGHT,
-        hard: false,
         reason: "dependency lockfile",
         matches: is_dependency_lockfile,
     },
 ];
 
 /// Flags changes to migrations, CI/CD, auth/security, infra, dependency
-/// manifests (hard High rules) and dependency lockfiles (Medium).
+/// manifests and dependency lockfiles. All signals are soft (Medium alone).
+/// When several rules match one file (for example `auth/Dockerfile` or a
+/// rename), every reason is kept but only the heaviest one has weight, so
+/// path signals alone never sum to High.
 pub struct HardPathDetector;
 
 impl Detector for HardPathDetector {
     fn detect(&self, file: &FileDiff) -> Vec<Signal> {
-        RULES
+        let mut signals: Vec<Signal> = RULES
             .iter()
             .filter_map(|rule| {
                 let path = file.paths().find(|p| (rule.matches)(&PathParts::new(p)))?;
-                let signal = Signal::file(
+                Some(Signal::file(
                     rule.detector,
                     rule.weight,
                     format!("{}: {}", rule.reason, code(path)),
-                );
-                Some(if rule.hard { signal.hard() } else { signal })
+                ))
             })
-            .collect()
+            .collect();
+        let max = signals.iter().map(|s| s.weight).max().unwrap_or(0);
+        let mut kept = false;
+        for s in &mut signals {
+            if s.weight == max && !kept {
+                kept = true;
+            } else {
+                s.weight = 0;
+            }
+        }
+        signals
     }
 }
 
@@ -284,7 +292,7 @@ mod tests {
     fn reasons(path: &str) -> Vec<String> {
         signals(path)
             .into_iter()
-            .inspect(|s| assert!(s.hard && s.weight == WEIGHT))
+            .inspect(|s| assert!(!s.hard && s.weight == WEIGHT))
             .map(|s| s.reason)
             .collect()
     }
@@ -376,6 +384,45 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    #[test]
+    fn path_rules_alone_are_medium() {
+        for p in [
+            "db/migrations/001_init.sql",
+            ".github/workflows/ci.yml",
+            "src/auth/login.ts",
+            "Dockerfile",
+            "Cargo.toml",
+        ] {
+            let sigs = signals(p);
+            assert_eq!(sigs.len(), 1, "{p}");
+            assert_eq!(
+                crate::signal::Tier::bucket(sigs[0].weight, sigs[0].hard),
+                crate::signal::Tier::Medium,
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_path_rules_do_not_sum_to_high() {
+        let check = |sigs: Vec<Signal>, reasons: usize| {
+            assert_eq!(sigs.len(), reasons, "{sigs:?}");
+            let total: u32 = sigs.iter().map(|s| s.weight).sum();
+            assert_eq!(total, WEIGHT, "{sigs:?}");
+            assert!(sigs.iter().all(|s| !s.hard));
+        };
+        // Security + infra, CI + security, migration + security.
+        check(signals("auth/Dockerfile"), 2);
+        check(signals(".github/workflows/security.yml"), 2);
+        check(signals("db/migrations/auth_users.sql"), 2);
+        // A rename touches two sensitive paths.
+        let diff = "diff --git a/src/auth.rs b/infra/main.tf\nsimilarity index 90%\nrename from src/auth.rs\nrename to infra/main.tf\n--- a/src/auth.rs\n+++ b/infra/main.tf\n@@ -1 +1 @@\n-a\n+b\n";
+        check(HardPathDetector.detect(&parse(diff).unwrap()[0]), 2);
+        // Manifest renamed to a lockfile: the heavier manifest weight is kept.
+        let diff = "--- a/Cargo.toml\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-a\n+b\n";
+        check(HardPathDetector.detect(&parse(diff).unwrap()[0]), 2);
     }
 
     #[test]

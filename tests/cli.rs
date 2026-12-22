@@ -59,14 +59,14 @@ fn tier_of<'a>(json: &'a Value, path: &str) -> &'a Value {
 fn json_scores_mixed_diff() {
     let json: Value = serde_json::from_str(&stdout(&["--format", "json"], "mixed.diff")).unwrap();
     assert_eq!(json["summary"]["files"], 6);
-    assert_eq!(tier_of(&json, "Cargo.toml"), "High");
+    assert_eq!(tier_of(&json, "Cargo.toml"), "Medium");
     assert_eq!(tier_of(&json, "src/api.rs"), "High");
     assert_eq!(tier_of(&json, "src/handler.go"), "High");
     assert_eq!(tier_of(&json, "web/list.ts"), "Medium");
     assert_eq!(tier_of(&json, "app/format.py"), "Low");
     assert_eq!(tier_of(&json, "README.md"), "Low");
-    assert_eq!(json["summary"]["high"], 3);
-    assert_eq!(json["summary"]["medium"], 1);
+    assert_eq!(json["summary"]["high"], 2);
+    assert_eq!(json["summary"]["medium"], 2);
     assert_eq!(json["summary"]["low"], 2);
 }
 
@@ -87,13 +87,15 @@ fn risk_and_cost_are_separate_axes() {
             .clone()
     };
     let (b, w) = (file(bump), file(workflow));
-    // Both are High risk (CI pipeline), but review cost differs.
-    assert_eq!(b["tier"], "High");
+    // The bump is a soft CI path signal (Medium). The new workflow is High:
+    // it grants `contents: write`. Review cost differs too.
+    assert_eq!(b["tier"], "Medium");
     assert_eq!(w["tier"], "High");
     assert_eq!(b["cost"]["tier"], "Low");
     assert_eq!(w["cost"]["tier"], "High");
     assert!(b["cost"]["score"].as_u64().unwrap() <= 5, "{b}");
-    assert_eq!(json["summary"]["high"], 2);
+    assert_eq!(json["summary"]["high"], 1);
+    assert_eq!(json["summary"]["medium"], 1);
     assert_eq!(json["summary"]["cost"]["high"], 1);
     assert_eq!(json["summary"]["cost"]["low"], 1);
     let total = b["cost"]["score"].as_u64().unwrap() + w["cost"]["score"].as_u64().unwrap();
@@ -101,7 +103,7 @@ fn risk_and_cost_are_separate_axes() {
 
     let md = stdout(&[], "workflows.diff");
     assert!(
-        md.contains("**2 files** · Risk: High 2 · Medium 0 · Low 0 (total "),
+        md.contains("**2 files** · Risk: High 1 · Medium 1 · Low 0 (total "),
         "{md}"
     );
     assert!(
@@ -110,9 +112,13 @@ fn risk_and_cost_are_separate_axes() {
     );
     assert!(
         md.contains(&format!(
-            "#### `{bump}` — Risk: High ({}) · Cost: Low ({})\n",
+            "- `{bump}` — Risk: Medium ({}) · Cost: Low ({}): CI/CD pipeline configuration: `{bump}`\n",
             b["score"], b["cost"]["score"]
         )),
+        "{md}"
+    );
+    assert!(
+        md.contains("new workflow write permission: `contents: write` **(hard rule)**"),
         "{md}"
     );
     assert!(
@@ -144,7 +150,9 @@ fn markdown_is_default_and_bucketed() {
     // High files show their hunks and reasons.
     assert!(md.contains("deleted guard/check: `if err != nil`"));
     assert!(md.contains("```diff\n@@ -20,6 +20,3 @@"));
-    assert!(md.contains("dependency manifest: `Cargo.toml` **(hard rule)**"));
+    assert!(md.contains(
+        "- `Cargo.toml` — Risk: Medium (30) · Cost: Low (1): dependency manifest: `Cargo.toml`\n"
+    ));
     // Medium files are one summary line without a diff.
     assert!(md.contains(
         "- `web/list.ts` — Risk: Medium (25) · Cost: Low (4): altered control flow: for_in_statement"
@@ -276,7 +284,7 @@ fn noprefix_config_keeps_mode_only_change_paths() {
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["summary"]["files"], 1);
     assert_eq!(json["files"][0]["path"], ".github/workflows/ci.yml");
-    assert_eq!(json["files"][0]["tier"], "High");
+    assert_eq!(json["files"][0]["tier"], "Medium");
 }
 
 #[test]
@@ -315,7 +323,58 @@ fn range_runs_git_diff_in_repo() {
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["summary"]["files"], 1);
     assert_eq!(json["files"][0]["path"], "src/auth.rs");
-    assert_eq!(json["files"][0]["tier"], "High");
+    // An auth path alone is a soft signal.
+    assert_eq!(json["files"][0]["tier"], "Medium");
+}
+
+/// Tier and score of `.github/workflows/ci.yml` changed by `hunk`.
+fn workflow_risk(hunk: &str) -> (String, u64) {
+    let path = ".github/workflows/ci.yml";
+    let diff = format!("--- a/{path}\n+++ b/{path}\n{hunk}");
+    let out = run(&["--stdin", "--format", "json"], &diff);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let file = &json["files"][0];
+    (
+        file["tier"].as_str().unwrap().to_string(),
+        file["score"].as_u64().unwrap(),
+    )
+}
+
+#[test]
+fn workflow_dependency_bump_is_not_high_even_with_write_access_in_context() {
+    let bump = workflow_risk(
+        "@@ -4,3 +4,3 @@\n     steps:\n-      - uses: actions/checkout@v4\n+      - uses: actions/checkout@v5\n       - run: cargo audit\n",
+    );
+    assert_eq!(bump.0, "Medium");
+    // Unchanged write access and trigger in the context do not raise the tier.
+    let with_context = workflow_risk(
+        "@@ -1,7 +1,7 @@\n on: pull_request_target\n permissions:\n   contents: write\n   pull-requests: write\n     steps:\n-      - uses: actions/checkout@v4\n+      - uses: actions/checkout@v5\n       - run: cargo audit\n",
+    );
+    assert_eq!(with_context, bump);
+}
+
+#[test]
+fn new_workflow_write_grants_and_pull_request_target_are_high() {
+    for added in [
+        "  contents: write",
+        "  pull-requests: write",
+        "  pull_request_target:",
+    ] {
+        let parent = if added.contains("write") {
+            "permissions:"
+        } else {
+            "on:"
+        };
+        let (tier, _) = workflow_risk(&format!(
+            "@@ -1,2 +1,3 @@\n {parent}\n   x: read\n+{added}\n"
+        ));
+        assert_eq!(tier, "High", "{added}");
+    }
 }
 
 #[test]
@@ -373,7 +432,7 @@ fn malformed_diff_fails_with_message() {
 }
 
 #[test]
-fn lockfiles_score_medium_without_hunks_while_manifests_stay_high() {
+fn manifests_and_lockfiles_score_medium_without_hunks() {
     let mut diff = String::new();
     for manifest in ["go.mod", "Cargo.toml", "package.json"] {
         diff.push_str(&format!(
@@ -399,11 +458,11 @@ fn lockfiles_score_medium_without_hunks_while_manifests_stay_high() {
         String::from_utf8_lossy(&json_out.stderr)
     );
     let json: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-    assert_eq!(json["summary"]["high"], 3);
-    assert_eq!(json["summary"]["medium"], 3);
+    assert_eq!(json["summary"]["high"], 0);
+    assert_eq!(json["summary"]["medium"], 6);
     assert_eq!(json["summary"]["low"], 0);
     for manifest in ["go.mod", "Cargo.toml", "package.json"] {
-        assert_eq!(tier_of(&json, manifest), "High", "{manifest}");
+        assert_eq!(tier_of(&json, manifest), "Medium", "{manifest}");
     }
     for lockfile in ["go.sum", "Cargo.lock", "package-lock.json"] {
         assert_eq!(tier_of(&json, lockfile), "Medium", "{lockfile}");
@@ -416,20 +475,19 @@ fn lockfiles_score_medium_without_hunks_while_manifests_stay_high() {
         String::from_utf8_lossy(&md_out.stderr)
     );
     let md = String::from_utf8(md_out.stdout).unwrap();
-    let high_idx = md.find("### High risk").unwrap();
-    let med_idx = md.find("### Medium risk").unwrap();
-    let high_section = &md[high_idx..med_idx];
-    let med_section = &md[med_idx..];
+    assert!(!md.contains("### High risk"), "{md}");
+    let med_section = &md[md.find("### Medium risk").unwrap()..];
 
-    // Manifests appear in High with diff hunks.
+    // Manifests are soft path signals: Medium, ranked above lockfiles.
     for manifest in ["go.mod", "Cargo.toml", "package.json"] {
         assert!(
-            high_section.contains(&format!("`{manifest}`")),
-            "{manifest}"
+            med_section.contains(&format!(
+                "- `{manifest}` — Risk: Medium (30) · Cost: Low (1): dependency manifest:"
+            )),
+            "{manifest}:\n{med_section}"
         );
     }
-    assert!(high_section.contains("```diff"));
-    assert!(high_section.contains("+new_dep = 2"));
+    assert!(med_section.find("`package.json`") < med_section.find("`go.sum`"));
 
     // Lockfiles appear as one-line summaries in Medium without raw hash hunks.
     for lockfile in ["go.sum", "Cargo.lock", "package-lock.json"] {
@@ -527,12 +585,12 @@ fn go_repo_scores_test_files_low_and_go_sum_medium() {
         String::from_utf8_lossy(&out.stderr)
     );
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(tier_of(&json, "go.mod"), "High");
+    assert_eq!(tier_of(&json, "go.mod"), "Medium");
     assert_eq!(tier_of(&json, "go.sum"), "Medium");
     assert_eq!(tier_of(&json, "config/env_test.go"), "Low");
     assert_eq!(tier_of(&json, "telemetry/telemetry_test.go"), "Low");
-    assert_eq!(json["summary"]["high"], 1);
-    assert_eq!(json["summary"]["medium"], 1);
+    assert_eq!(json["summary"]["high"], 0);
+    assert_eq!(json["summary"]["medium"], 2);
     assert_eq!(json["summary"]["low"], 2);
 }
 
