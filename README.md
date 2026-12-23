@@ -12,6 +12,23 @@ Risk-first code review reports for pull requests and local diffs.
 
 Medium starts at 20 points, High at 50. Sensitive paths (CI/CD, migrations, auth, infra, dependency manifests) are soft signals: alone they give Medium, also when several path rules match one file. Only hard signals force High: deleted guards, and GitHub workflow write permissions or `pull_request_target` triggers that are new in a hunk and sit at the top level or in a job under a visible top-level `jobs:`. Narrowing `write-all` is not a new grant. Library users can add a `CriticalityClassifier` (`Scorer::with_classifier`); it adds at most 25 advisory points per file and is never hard. The CLI uses none.
 
+## GitHub Action (one step)
+
+```yaml
+name: Code Review
+on: [pull_request]
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: Mcbeer/better-code-review@v0.1.0
+```
+
+The action needs no checkout. It downloads the Linux x64 release binary of the same version, checks it against the release `SHA256SUMS.txt`, checks out the PR history into `.better-code-review-pr`, and posts or updates one PR comment with the default token. It skips non-`pull_request` events, fork PRs and `dependabot[bot]` PRs, and does not comment when the PR is closed or its head has moved. It uses no models, no secrets and never approves. Optional `with: coverage-file: <workspace-relative path>` adds a coverage report made by earlier steps of the same job.
+
 ## GitHub Actions (reusable workflow)
 
 Add `.github/workflows/review.yml` to any repository:

@@ -1,0 +1,243 @@
+name: Better Code Review
+description: Post one advisory risk report comment on a pull request. No models, no secrets, no approval.
+branding:
+  icon: eye
+  color: blue
+
+inputs:
+  coverage-file:
+    description: 'Optional coverage report (LCOV, Go coverprofile or Cobertura XML), relative to the workspace'
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Check event
+      id: guard
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REPO: ${{ github.repository }}
+        REPO_ID: ${{ github.event.repository.id }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+        PR_USER: ${{ github.event.pull_request.user.login }}
+      run: |
+        if [[ "$EVENT_NAME" != "pull_request" ]]; then
+          echo "::notice::Better Code Review runs only on pull_request events; skipped."
+          echo "run=false" >> "$GITHUB_OUTPUT"
+        elif [[ -z "$HEAD_REPO_ID" || "$HEAD_REPO_ID" != "$REPO_ID" || "$HEAD_REPO" != "$REPO" ]]; then
+          echo "::notice::Better Code Review skips pull requests from forks."
+          echo "run=false" >> "$GITHUB_OUTPUT"
+        elif [[ "$PR_USER" == "dependabot[bot]" ]]; then
+          echo "::notice::Better Code Review skips Dependabot pull requests."
+          echo "run=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "run=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Download verified binary
+      if: steps.guard.outputs.run == 'true'
+      shell: bash
+      env:
+        # Keep equal to the release tag of this action.
+        VERSION: v0.1.0
+        RELEASE_REPO: Mcbeer/better-code-review
+      run: |
+        archive="better-code-review-x86_64-unknown-linux-musl.tar.gz"
+        base_url="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"
+        bin_dir="$RUNNER_TEMP/bcr-bin"
+        mkdir -p "$bin_dir"
+        cd "$bin_dir" || exit 1
+        curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/${archive}" -o "$archive"
+        curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/SHA256SUMS.txt" -o SHA256SUMS.txt
+        # No regex intervals: some awk builds (old mawk) do not support {64}.
+        expected="$(awk -v f="$archive" 'length($1) == 64 && $1 ~ /^[0-9a-f]+$/ && substr($0, 65, 2) == "  " && substr($0, 67) == f { print }' SHA256SUMS.txt)"
+        if [[ -z "$expected" || "$(printf '%s\n' "$expected" | wc -l)" -ne 1 ]]; then
+          echo "::error::Expected exactly one SHA-256 entry for ${archive} in SHA256SUMS.txt."
+          exit 1
+        fi
+        printf '%s\n' "$expected" | sha256sum -c -
+
+        entries="$(tar -tzvf "$archive")"
+        if [[ "$(printf '%s\n' "$entries" | wc -l)" -ne 1 ]]; then
+          echo "::error::Expected exactly one entry in ${archive}."
+          exit 1
+        fi
+        if [[ "$entries" != -* || "$entries" == *" -> "* || "$entries" == *" link to "* ]]; then
+          echo "::error::Archive entry is not a regular file: ${entries}"
+          exit 1
+        fi
+        entry_name="$(printf '%s\n' "$entries" | awk '{ print $NF }')"
+        if [[ "$entry_name" != "better-code-review" && "$entry_name" != "./better-code-review" ]]; then
+          echo "::error::Unexpected archive entry: ${entry_name}"
+          exit 1
+        fi
+
+        mkdir -p extracted
+        tar -xzf "$archive" --no-same-owner -C extracted "$entry_name"
+        if [[ ! -f "extracted/better-code-review" || -L "extracted/better-code-review" ]]; then
+          echo "::error::Extracted better-code-review is not a regular file."
+          exit 1
+        fi
+        chmod 0755 extracted/better-code-review
+
+    - name: Checkout pull request
+      if: steps.guard.outputs.run == 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        path: .better-code-review-pr
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Generate report
+      if: steps.guard.outputs.run == 'true'
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        LINK_BASE: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.head.sha }}
+        COVERAGE_FILE: ${{ inputs.coverage-file }}
+      run: |
+        args=(
+          --repo "$GITHUB_WORKSPACE/.better-code-review-pr"
+          --range "${BASE_SHA}...${HEAD_SHA}"
+          --link-base "$LINK_BASE"
+        )
+        if [[ -n "$COVERAGE_FILE" ]]; then
+          if [[ "$COVERAGE_FILE" == /* || "$COVERAGE_FILE" == *\\* || "$COVERAGE_FILE" == *$'\n'* || "$COVERAGE_FILE" == ".." || "$COVERAGE_FILE" == ../* || "$COVERAGE_FILE" == */.. || "$COVERAGE_FILE" == */../* ]]; then
+            echo "::error::coverage-file must be a workspace-relative path without '..' segments."
+            exit 1
+          fi
+          ws_root="$(realpath "$GITHUB_WORKSPACE")"
+          cov_path="$(realpath -e "$GITHUB_WORKSPACE/$COVERAGE_FILE" 2>/dev/null || true)"
+          if [[ -z "$cov_path" || "$cov_path" != "${ws_root}/"* || ! -f "$cov_path" ]]; then
+            echo "::error::coverage-file not found or outside the workspace."
+            exit 1
+          fi
+          args+=(--coverage "$cov_path")
+        fi
+        mkdir -p "$RUNNER_TEMP/bcr-report"
+        # The report goes to a file only, never to the log.
+        "$RUNNER_TEMP/bcr-bin/extracted/better-code-review" "${args[@]}" > "$RUNNER_TEMP/bcr-report/report.md"
+
+    - name: Post or update comment
+      if: steps.guard.outputs.run == 'true'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        REPORT_PATH: ${{ runner.temp }}/bcr-report/report.md
+      with:
+        script: |
+          const fs = require('fs');
+          const { owner, repo } = context.repo;
+          const pull_number = context.payload.pull_request.number;
+          const expectedHeadSha = context.payload.pull_request.head.sha;
+
+          async function isCurrentHead() {
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+            if (pr.state !== 'open' || pr.head.sha !== expectedHeadSha) {
+              core.info(
+                `Skipping comment: PR #${pull_number} is ${pr.state} at ${pr.head.sha} (expected ${expectedHeadSha}).`
+              );
+              return false;
+            }
+            return true;
+          }
+
+          if (!(await isCurrentHead())) {
+            return;
+          }
+
+          const marker = '<!-- better-code-review -->\n';
+          const maxLen = 65000;
+          const notice = '\n\n_(Report truncated to fit GitHub comment size limit.)_';
+
+          function closingFor(openFenceIndent, openFenceLen, openDetails) {
+            let closing = '';
+            if (openFenceLen > 0) {
+              closing += '\n' + openFenceIndent + '`'.repeat(openFenceLen);
+            }
+            if (openDetails > 0) {
+              closing += '\n</details>'.repeat(openDetails);
+            }
+            return closing;
+          }
+
+          function truncateMarkdown(text, limit) {
+            if (text.length <= limit) {
+              return text;
+            }
+            const lines = text.split('\n');
+            const kept = [];
+            let keptLen = 0;
+            let openFenceIndent = '';
+            let openFenceLen = 0;
+            let openDetails = 0;
+
+            for (const line of lines) {
+              let nextFenceIndent = openFenceIndent;
+              let nextFenceLen = openFenceLen;
+              let nextDetails = openDetails;
+
+              if (openFenceLen === 0) {
+                const openMatch = line.match(/^( {0,3})(`{3,})([^`]*)$/);
+                if (openMatch) {
+                  nextFenceIndent = openMatch[1];
+                  nextFenceLen = openMatch[2].length;
+                } else if (/^\s*<details>\s*$/i.test(line)) {
+                  nextDetails += 1;
+                } else if (/^\s*<\/details>\s*$/i.test(line)) {
+                  nextDetails = Math.max(0, nextDetails - 1);
+                }
+              } else {
+                const closeMatch = line.match(/^( {0,3})(`{3,})[ \t]*$/);
+                if (closeMatch && closeMatch[2].length >= openFenceLen) {
+                  nextFenceIndent = '';
+                  nextFenceLen = 0;
+                }
+              }
+
+              const nextLen = (kept.length > 0 ? keptLen + 1 : 0) + line.length;
+              const totalLen = nextLen + closingFor(nextFenceIndent, nextFenceLen, nextDetails).length + notice.length;
+              if (totalLen > limit) {
+                break;
+              }
+
+              kept.push(line);
+              keptLen = nextLen;
+              openFenceIndent = nextFenceIndent;
+              openFenceLen = nextFenceLen;
+              openDetails = nextDetails;
+            }
+
+            return kept.join('\n') + closingFor(openFenceIndent, openFenceLen, openDetails) + notice;
+          }
+
+          const raw = fs.readFileSync(process.env.REPORT_PATH, 'utf8');
+          const body = truncateMarkdown(marker + raw, maxLen);
+
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number: pull_number,
+            per_page: 100,
+          });
+          const existing = comments.find(
+            (c) =>
+              c.user &&
+              c.user.login === 'github-actions[bot]' &&
+              typeof c.body === 'string' &&
+              c.body.startsWith('<!-- better-code-review -->')
+          );
+
+          if (!(await isCurrentHead())) {
+            return;
+          }
+
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
+          }
