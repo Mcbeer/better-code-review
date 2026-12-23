@@ -2,6 +2,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use better_code_review::decision::{self, CiStatus};
 use better_code_review::llm::{
     self,
     config::{LlmConfig, LlmOptions, Secret},
@@ -13,6 +14,15 @@ use clap::{Parser, ValueEnum};
 enum Format {
     Markdown,
     Json,
+    /// Dry-run review decision as JSON. No LLM calls, no API writes.
+    Decision,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Ci {
+    Passed,
+    Failed,
+    Pending,
 }
 
 /// Score the risk of a diff, file by file and hunk by hunk.
@@ -39,6 +49,10 @@ struct Args {
     /// Base URL for file links in Markdown, for example `https://github.com/o/r/blob/<sha>`.
     #[arg(long)]
     link_base: Option<String>,
+
+    /// Known CI result for `--format decision`. Absent means unknown.
+    #[arg(long, value_enum)]
+    ci: Option<Ci>,
 
     /// Coverage report (LCOV, Go coverprofile or Cobertura XML). Repeat for more reports.
     #[arg(long, value_name = "PATH")]
@@ -105,8 +119,17 @@ fn main() -> ExitCode {
 }
 
 fn run(mut args: Args) -> Result<String, Box<dyn std::error::Error>> {
+    let is_decision = matches!(args.format, Format::Decision);
+    if args.ci.is_some() && !is_decision {
+        return Err("--ci needs --format decision".into());
+    }
     // Check the LLM settings before any work, so a bad flag fails fast.
-    let llm = LlmConfig::from_options(args.llm_options(), |k| std::env::var(k).ok())?;
+    // The decision makes no LLM calls, so it ignores them.
+    let llm = if is_decision {
+        None
+    } else {
+        LlmConfig::from_options(args.llm_options(), |k| std::env::var(k).ok())?
+    };
     let repo = args
         .repo
         .or_else(|| args.range.as_ref().map(|_| PathBuf::from(".")));
@@ -127,5 +150,13 @@ fn run(mut args: Args) -> Result<String, Box<dyn std::error::Error>> {
     Ok(match args.format {
         Format::Markdown => render::markdown::render(&report, args.link_base.as_deref()),
         Format::Json => render::json::render(&report) + "\n",
+        Format::Decision => {
+            let ci = args.ci.map(|c| match c {
+                Ci::Passed => CiStatus::Passed,
+                Ci::Failed => CiStatus::Failed,
+                Ci::Pending => CiStatus::Pending,
+            });
+            serde_json::to_string_pretty(&decision::decide(&report, ci))? + "\n"
+        }
     })
 }

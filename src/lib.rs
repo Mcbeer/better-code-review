@@ -4,6 +4,7 @@
 
 pub mod cosmetic;
 pub mod cost;
+pub mod decision;
 pub mod detectors;
 pub mod diff;
 pub mod lang;

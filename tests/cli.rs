@@ -197,6 +197,46 @@ fn empty_input_reports_no_changes() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("No changes found."));
 }
 
+#[test]
+fn dry_run_decision_holds_and_needs_explicit_format() {
+    let d: Value = serde_json::from_str(&stdout(
+        &["--format", "decision", "--ci", "passed"],
+        "mixed.diff",
+    ))
+    .unwrap();
+    assert_eq!(d["dry_run"], true);
+    assert_eq!(d["decision"], "hold");
+    assert_eq!(d["ci"], "passed");
+    let reasons = d["reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|r| r["code"] == "hard_signal"), "{d}");
+    let out = run(&["--ci", "passed"], "");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--ci needs --format decision"));
+}
+
+#[test]
+fn dry_run_decision_ignores_incomplete_llm_settings() {
+    let with_provider = |format: &str| {
+        Command::new(env!("CARGO_BIN_EXE_better-code-review"))
+            .args(["--format", format])
+            .env("BCR_LLM_PROVIDER", "openai")
+            .env_remove("BCR_LLM_MODEL")
+            .stdin(std::fs::File::open(fixture("billing.diff")).unwrap())
+            .output()
+            .unwrap()
+    };
+    let out = with_provider("decision");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let d: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(d["decision"], "hold");
+    // Other formats still check the LLM settings.
+    assert!(!with_provider("json").status.success());
+}
+
 /// Run git in `dir` with an isolated config.
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")

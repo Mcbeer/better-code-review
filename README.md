@@ -51,4 +51,21 @@ better-code-review --range main...HEAD --coverage lcov.info --format json
 
 # Pipe a diff from stdin
 git diff main...HEAD | better-code-review
+
+# Dry-run review decision (JSON): would_approve or hold, with reasons
+better-code-review --range main...HEAD --coverage lcov.info --format decision --ci passed
 ```
+
+The dry-run decision is opt-in and read-only. It never approves, merges or
+writes to GitHub, and it makes no LLM calls (LLM settings are ignored). It
+holds for human review on failed, pending or unknown CI (no `--ci`), an empty
+diff, a binary or deleted file, a file without hunks (header-, mode- or
+rename-only), a hunk without `+` or `-` lines, any hard signal (file or hunk)
+and any file whose test proof is not `verified`. Without test proof, only docs
+(`.md`, `.rst`, `.adoc`) and test files in Rust, TypeScript, JavaScript, Python
+or Go are exempt. Other files hold, also cosmetic-only source (comments can be
+directives such as `//go:build`), scripts, config, manifests, lockfiles and
+unknown types. A risk tier alone does not hold; the exit
+status stays 0. Matching tests without coverage are not proof, so without
+`--coverage` changed production code always holds. A mode change together
+with content edits is not visible to the decision.
