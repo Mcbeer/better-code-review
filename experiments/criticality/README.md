@@ -286,3 +286,47 @@ diff for training; the file then holds source text. Files are mode 600; keep
 them private. Nothing is uploaded. Local runs need no Actions: `prepare` takes a
 diff and the binding, and `predict` needs `fetch` first, then
 `unshare --user --map-root-user --net -- <python> -m pilot.advisory predict --out <dir>`.
+
+## Reviewer feedback on the dry-run decision (`python -m pilot.feedback`)
+
+PR-level and separate from the file labels above. A reviewer posts this PR
+comment by hand. Nothing posts it for them. Use the full lowercase head SHA
+(40 hex for SHA-1 or 64 hex for SHA-256 repositories) and the decision that `--format decision` showed; `reason` is optional, one line:
+
+```text
+bcr-feedback v1
+head: 0123456789abcdef0123456789abcdef01234567
+shown: hold
+human: would_approve
+reason: docs-only change, CI green
+```
+
+`human` is `would_approve`, `hold` or `unsure`. Collect it read-only (stdlib
+Python and `gh api` GET requests; the `gh` login needs read access):
+
+```sh
+python -m pilot.feedback --repo owner/name --pr 7 --head <full head SHA> [--include-reasons]
+```
+
+It prints one JSON record on one line, so `>> feedback.jsonl` appends a JSONL
+record for later replay: repo, PR, head SHA, `status`, `shown`, `human` and
+counts (`responses`, `stale`, `ignored`). Reason text is left out by default.
+`--include-reasons` adds `reasons` for an `ok` result; it is arbitrary text
+from PR comments and can hold anything a person typed, so keep it private.
+Status:
+
+- `ok`: all counted responses agree on `shown` and `human`.
+- `conflicting`: they disagree; `shown` and `human` stay null.
+- `stale`: feedback exists only for other head SHAs.
+- `missing`: no counted feedback.
+- `stale_head`: the PR head is not `--head` before or after the comments are
+  read (a push during the read also gives this); no feedback is reported.
+
+Only PR conversation comments in exactly this form count, from a `User` with
+OWNER, MEMBER or COLLABORATOR association; the most recently created valid
+comment per person wins (by comment ID; an edit does not reorder it). Bots and
+other authors are counted as `ignored`. Comment text is only parsed, never run.
+Merges, reactions, review approvals and file labels are not feedback. The
+record has no author names, comment bodies or patches. Limits: `shown` is what
+the reviewer reports, not checked against a tool run; an edited comment counts
+with its current text; more than 5000 comments is an error.
