@@ -103,15 +103,18 @@ def decide(binary: Path, case: dict, flags: list[str]) -> dict:
             raise RuntimeError(f"decision CLI timed out after {DECIDE_TIMEOUT_S}s") from None
     if out.returncode != 0:
         raise RuntimeError(f"decision CLI failed with exit {out.returncode}")
-    try:  # anything unexpected fails the whole run; it never counts as approval
+    # Anything unexpected fails the whole run; it never counts as an outcome.
+    try:
         d = json.loads(out.stdout)
-        run = {"decision": d["decision"], "codes": [r["code"] for r in d["reasons"]]}
-    except (ValueError, KeyError, TypeError):
-        raise RuntimeError("unsupported decision CLI response") from None
-    if run["decision"] not in ("would_approve", "hold") or not all(
-            isinstance(c, str) for c in run["codes"]):
+    except ValueError:
+        d = None
+    reasons = d.get("reasons") if isinstance(d, dict) else None
+    if not (isinstance(reasons, list) and reasons and d.get("dry_run") is True
+            and d.get("decision") in ("would_approve", "hold")
+            and all(isinstance(r, dict) and isinstance(r.get("code"), str) and r["code"]
+                    for r in reasons)):
         raise RuntimeError("unsupported decision CLI response")
-    return run
+    return {"decision": d["decision"], "codes": [r["code"] for r in reasons]}
 
 
 def _label(fb: dict | None) -> str:

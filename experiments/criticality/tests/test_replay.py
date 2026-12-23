@@ -79,7 +79,8 @@ def test_rejects_duplicate_identities_and_bad_records(tmp_path):
 
 
 def _fake_bin(path: Path, decision: str) -> Path:
-    path.write_text(f"#!/bin/sh\nprintf '%s' '{{\"decision\": \"{decision}\", \"reasons\": []}}'\n")
+    body = json.dumps({"dry_run": True, "decision": decision, "reasons": [{"code": "x"}]})
+    path.write_text(f"#!/bin/sh\nprintf '%s' '{body}'\n")
     path.chmod(0o700)
     return path
 
@@ -134,8 +135,24 @@ def test_timeout_fails_the_run(tmp_path, monkeypatch):
         replay.replay(_fake_bin(tmp_path / "bcr", "hold"), _write(tmp_path, "c.jsonl", [CASE]), [])
 
 
-@pytest.mark.parametrize("stdout", ['{"decision": "approve", "reasons": []}', "not json",
-                                    '{"decision": "would_approve"}', '{"decision": "hold", "reasons": [1]}'])
+GOOD = {"dry_run": True, "decision": "would_approve", "reasons": [{"code": "no_blockers"}]}
+
+
+def test_supported_cli_response_counts(tmp_path):
+    fake = tmp_path / "bcr"
+    fake.write_text(f"#!/bin/sh\nprintf '%s' '{json.dumps(GOOD)}'\n")
+    fake.chmod(0o700)
+    run = replay.decide(fake, CASE, [])
+    assert run == {"decision": "would_approve", "codes": ["no_blockers"]}
+
+
+@pytest.mark.parametrize("stdout", [json.dumps(r) for r in [
+    {**GOOD, "reasons": ""}, {**GOOD, "reasons": []}, {**GOOD, "reasons": None},
+    {**GOOD, "reasons": [{"code": ""}]}, {**GOOD, "reasons": [{"code": 1}]},
+    {**GOOD, "reasons": ["no_blockers"]}, {**GOOD, "reasons": [{}]},
+    {**GOOD, "dry_run": False}, {k: v for k, v in GOOD.items() if k != "dry_run"},
+    {**GOOD, "decision": "approve"}, [GOOD],
+]] + ["not json", ""])
 def test_unsupported_cli_response_fails_the_run(tmp_path, stdout):
     fake = tmp_path / "bcr"
     fake.write_text(f"#!/bin/sh\nprintf '%s' '{stdout}'\n")
