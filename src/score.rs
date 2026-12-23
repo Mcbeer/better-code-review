@@ -99,10 +99,35 @@ impl HunkReport {
     }
 }
 
+/// Largest weight that a [`CriticalityClassifier`] can add to one file.
+/// Alone it gives at most Medium; with other signals it can reach High.
+pub const MAX_CLASSIFIER_WEIGHT: u32 = 25;
+
+/// Detector name of classifier signals.
+pub const CLASSIFIER_NAME: &str = "classifier";
+
+/// Advisory criticality of one file from a [`CriticalityClassifier`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Criticality {
+    /// Extra risk weight. The scorer caps it at [`MAX_CLASSIFIER_WEIGHT`].
+    pub weight: u32,
+    pub reason: String,
+}
+
+/// External criticality judgement, for example from a fast model. The
+/// scorer adds the result as one soft file-level signal: it is bounded by
+/// [`MAX_CLASSIFIER_WEIGHT`], never hard, and cannot remove detector signals.
+pub trait CriticalityClassifier {
+    /// Classify `file`. `signals` are the deterministic detector signals.
+    /// `None` means no opinion.
+    fn classify(&self, file: &FileDiff, signals: &[Signal]) -> Option<Criticality>;
+}
+
 /// Runs all detectors on every file and builds a [`Report`].
 pub struct Scorer {
     detectors: Vec<Box<dyn Detector>>,
     prover: Prover,
+    classifier: Option<Box<dyn CriticalityClassifier>>,
 }
 
 impl Scorer {
@@ -110,7 +135,14 @@ impl Scorer {
         Self {
             detectors,
             prover: Prover::default(),
+            classifier: None,
         }
+    }
+
+    /// Add advisory signals from `classifier`. The default is no classifier.
+    pub fn with_classifier(mut self, classifier: Box<dyn CriticalityClassifier>) -> Self {
+        self.classifier = Some(classifier);
+        self
     }
 
     /// Use `prover` for test proof instead of the zero-config default.
@@ -154,7 +186,15 @@ impl Scorer {
     }
 
     fn score_file(&self, file: &FileDiff, prover: &DiffProver<'_>) -> FileReport {
-        let signals: Vec<Signal> = self.detectors.iter().flat_map(|d| d.detect(file)).collect();
+        let mut signals: Vec<Signal> = self.detectors.iter().flat_map(|d| d.detect(file)).collect();
+        let advice = self
+            .classifier
+            .as_ref()
+            .and_then(|c| c.classify(file, &signals));
+        if let Some(c) = advice {
+            let weight = c.weight.min(MAX_CLASSIFIER_WEIGHT);
+            signals.push(Signal::file(CLASSIFIER_NAME, weight, c.reason));
+        }
         let hunks = file
             .hunks
             .iter()
@@ -309,6 +349,48 @@ mod tests {
         let order: Vec<_> = r.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(order, vec!["b.txt", "a.txt"]);
         assert!(r.files[0].cost.score > r.files[1].cost.score);
+    }
+
+    /// Test double: gives a fixed opinion on files whose path contains a key,
+    /// and reports the detector signal count it saw.
+    struct Classifier(&'static str, u32);
+
+    impl CriticalityClassifier for Classifier {
+        fn classify(&self, file: &FileDiff, signals: &[Signal]) -> Option<Criticality> {
+            file.path().contains(self.0).then(|| Criticality {
+                weight: self.1,
+                reason: format!("critical ({} signals)", signals.len()),
+            })
+        }
+    }
+
+    #[test]
+    fn classifier_adds_bounded_soft_signal() {
+        let scorer = Scorer::new(vec![Box::new(Fixed("mid", Signal::file("t", 15, "x")))])
+            .with_classifier(Box::new(Classifier("txt", 1000)));
+        let r = scorer.score(&parse(DIFF).unwrap());
+        let file = |p: &str| r.files.iter().find(|f| f.path == p).unwrap();
+        // Alone, the classifier gives at most Medium.
+        let a = file("a.txt");
+        assert_eq!((a.score, a.tier), (MAX_CLASSIFIER_WEIGHT, Tier::Medium));
+        let reason = &a.reasons[0];
+        assert_eq!(reason.detector, CLASSIFIER_NAME);
+        assert_eq!(reason.reason, "critical (0 signals)");
+        assert!(!reason.hard && reason.hunk.is_none());
+        // With detector signals, it adds to the score and sees them.
+        let mid = file("mid.txt");
+        assert_eq!(
+            (mid.score, mid.tier),
+            (15 + MAX_CLASSIFIER_WEIGHT, Tier::Medium)
+        );
+        assert_eq!(mid.reasons[1].reason, "critical (1 signals)");
+    }
+
+    #[test]
+    fn classifier_without_opinion_changes_nothing() {
+        let scorer = Scorer::new(vec![]).with_classifier(Box::new(Classifier("none", 10)));
+        let r = scorer.score(&parse(DIFF).unwrap());
+        assert!(r.files.iter().all(|f| f.score == 0 && f.reasons.is_empty()));
     }
 
     #[test]

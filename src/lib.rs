@@ -19,16 +19,19 @@ use std::path::{Path, PathBuf};
 
 use detectors::{
     AstDetector, ChurnDetector, CodeownersDetector, Detector, FanInDetector, HardPathDetector,
+    WorkflowDetector,
 };
 use proof::Prover;
 use score::Scorer;
 
 /// Build the standard detector pipeline. Repo-based detectors (fan-in,
 /// CODEOWNERS) run only when a repo path is given. Test proof always runs;
-/// it uses coverage reports and repo tests when given.
+/// it uses coverage reports and repo tests when given. No criticality
+/// classifier is set; see [`Scorer::with_classifier`].
 pub fn default_scorer(repo: Option<&Path>, coverage: &[PathBuf]) -> std::io::Result<Scorer> {
     let mut detectors: Vec<Box<dyn Detector>> = vec![
         Box::new(HardPathDetector),
+        Box::new(WorkflowDetector),
         Box::new(AstDetector),
         Box::new(ChurnDetector),
     ];

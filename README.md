@@ -8,6 +8,10 @@ Risk-first code review reports for pull requests and local diffs.
 2. **Pass 2 — Test Proof**: Maps LCOV, Go coverprofile, or Cobertura XML coverage reports onto changed hunks to highlight untested lines.
 3. **Pass 3 — Opt-in LLM Summary**: Optionally adds a structured reviewer summary via OpenAI, Anthropic, Gemini, or a custom OpenAI-compatible gateway.
 
+### Risk tiers
+
+Medium starts at 20 points, High at 50. Sensitive paths (CI/CD, migrations, auth, infra, dependency manifests) are soft signals: alone they give Medium, also when several path rules match one file. Only hard signals force High: deleted guards, and GitHub workflow write permissions or `pull_request_target` triggers that are new in a hunk and sit at the top level or in a job under a visible top-level `jobs:`. Narrowing `write-all` is not a new grant. Library users can add a `CriticalityClassifier` (`Scorer::with_classifier`); it adds at most 25 advisory points per file and is never hard. The CLI uses none.
+
 ## GitHub Actions (reusable workflow)
 
 Add `.github/workflows/review.yml` to any repository:
@@ -27,6 +31,7 @@ jobs:
 
 - **Optional coverage**: Run your test job first (`needs: [test]`), upload an artifact, and pass `coverage-artifact` and `coverage-file` in `with:`.
 - **Optional LLM summary**: Pass `llm-provider`, `llm-model` (and optionally `llm-endpoint`, `llm-auth`) via repository/environment `vars.*`, and pass `llm-api-key: ${{ secrets.BCR_LLM_API_KEY }}` under `secrets:`.
+- **Optional Laya advisory (experimental, off by default)**: A separate reusable workflow, `.github/workflows/laya-advisory.yml`, called from its own caller workflow with `tool-sha: <same 40-char SHA as in uses:>`. It runs the pinned local Laya model on the changed files and uploads two artifacts for 7 days: uncalibrated advisory predictions and a blind human feedback sheet. It never changes the report, risk scores or gates, posts no comment and uses no secrets. Do not make it a required check. See `experiments/criticality/README.md` ("Advisory PR stage").
 - **Security & supply-chain**: Fork PRs and `dependabot[bot]` PRs are skipped automatically. Callers passing `llm-api-key` should pin the reusable workflow to a full 40-char commit SHA and either verify that immutable GitHub Releases are enabled on the publisher's repository (`release-repo`) or pin the tarball digest via `with: sha256`.
 
 ## Release binaries

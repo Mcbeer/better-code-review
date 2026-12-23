@@ -1,0 +1,11 @@
+# Exact CPU runtime for the criticality pilot. Scores can shift between builds.
+# torch comes from https://download.pytorch.org/whl/cpu as 2.14.0+cpu.
+laya==0.3.20
+torch==2.14.0
+transformers==5.17.0
+tokenizers==0.23.2
+safetensors==0.8.0
+huggingface-hub==1.33.0
+numpy==2.5.2
+pyyaml==6.0.3
+pytest==8.4.2

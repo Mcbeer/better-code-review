@@ -22,14 +22,14 @@ mod tests {
         let out = render(&report);
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["summary"]["files"], 1);
-        assert_eq!(v["summary"]["high"], 1);
+        assert_eq!(v["summary"]["medium"], 1);
         let f = &v["files"][0];
         assert_eq!(f["path"], "Cargo.toml");
         assert_eq!(f["status"], "modified");
-        assert_eq!(f["tier"], "High");
-        assert_eq!(f["score"], 100);
+        assert_eq!(f["tier"], "Medium");
+        assert_eq!(f["score"], 30);
         assert_eq!(f["reasons"][0]["detector"], "hard-path");
-        assert_eq!(f["reasons"][0]["hard"], true);
+        assert_eq!(f["reasons"][0]["hard"], false);
         assert!(f["reasons"][0].get("hunk").is_none());
         let h = &f["hunks"][0];
         assert_eq!(h["new_start"], 1);

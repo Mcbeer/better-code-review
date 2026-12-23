@@ -1,0 +1,29 @@
+diff --git a/cr.txt b/cr.txt
+index 5c0aa60..1ed3670 100644
+--- a/cr.txt
++++ b/cr.txt
+@@ -1,5 +1,5 @@
+ one
+ ctx ab
+ keep
+-check()
++pass
+ end
+diff --git a/ls.txt b/ls.txt
+index 8839389..33853c5 100644
+--- a/ls.txt
++++ b/ls.txt
+@@ -1,5 +1,5 @@
+ one
+ ctx a b
+ keep
+-check()
++pass
+ end
+diff --git a/name sep.txt b/name sep.txt
+index 587be6b..975fbec 100644
+--- a/name sep.txt
++++ b/name sep.txt
+@@ -1 +1 @@
+-x
++y

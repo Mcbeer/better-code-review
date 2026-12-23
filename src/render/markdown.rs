@@ -455,7 +455,7 @@ fn listed(items: Vec<String>) -> String {
 }
 
 /// Hunks to show for a High file: risky hunks, or all hunks when the risk is
-/// file-level only (for example a hard path rule).
+/// file-level only (for example path rules).
 fn shown_hunks(f: &FileReport) -> impl Iterator<Item = &HunkReport> {
     let is_risky = |h: &HunkReport| h.score > 0 || h.reasons.iter().any(|r| r.hard);
     let any_risky = f.hunks.iter().any(is_risky);
