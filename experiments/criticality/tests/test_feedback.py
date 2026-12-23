@@ -150,3 +150,39 @@ def test_gh_timeout_or_missing_exits_cleanly(capsys, monkeypatch, fail, message)
     assert feedback.main(["--repo", "o/r", "--pr", "7", "--head", HEAD]) == 1
     out = capsys.readouterr()
     assert (out.out, out.err) == ("", message)
+
+
+def _serve(monkeypatch, pull, comments):
+    monkeypatch.setattr(feedback, "gh_api", lambda path: comments if "page=" in path else pull)
+
+
+GOOD_PULL = {"head": {"sha": HEAD}}
+BAD = [
+    (GOOD_PULL, [{**_c(1, _body()), "body": 5}]),
+    (GOOD_PULL, [{**_c(1, _body()), "body": ["SECRET"]}]),
+    (GOOD_PULL, [{**_c(1, _body()), "user": "SECRET"}]),
+    *[(GOOD_PULL, [{**_c(1, _body()), "body": v}]) for v in (0, False, [])],  # falsey, not absent
+    *[(GOOD_PULL, [{**_c(1, _body()), "user": v}]) for v in (0, False, [], "")],
+    ({"head": "SECRET"}, []),
+    ({"head": ["SECRET"]}, []),
+    *[({"head": v}, []) for v in (0, False, [], "")],
+    *[(GOOD_PULL, [_c(i, _body())]) for i in (None, True, 0, -1, "1")],  # comment id
+    *[(GOOD_PULL, [_c(1, _body(), user=u)]) for u in (None, True, 0, "1")],  # vote author id
+    (GOOD_PULL, ["SECRET"]),
+]
+
+
+@pytest.mark.parametrize("pull, comments", BAD)
+def test_malformed_api_data_exits_cleanly(capsys, monkeypatch, pull, comments):
+    _serve(monkeypatch, pull, comments)
+    assert feedback.main(["--repo", "o/r", "--pr", "7", "--head", HEAD, "--include-reasons"]) == 1
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "error: unexpected API response\n")
+
+
+def test_deleted_or_untrusted_users_stay_ignored(capsys, monkeypatch):
+    deleted = {"id": 2, "body": _body(), "author_association": "MEMBER", "user": None}
+    _serve(monkeypatch, GOOD_PULL, [deleted, _c(3, _body(), user=None, assoc="NONE")])
+    assert feedback.main(["--repo", "o/r", "--pr", "7", "--head", HEAD]) == 0
+    rec = json.loads(capsys.readouterr().out)
+    assert (rec["status"], rec["responses"], rec["ignored"]) == ("missing", 0, 2)

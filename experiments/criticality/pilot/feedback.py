@@ -84,6 +84,10 @@ def _comments(api: Api, repo: str, pr: int) -> list[dict]:
     raise RuntimeError("too many comments; refusing a partial result")
 
 
+def _positive_id(v: object) -> bool:
+    return type(v) is int and v > 0  # not bool, not null
+
+
 def _trusted(c: dict) -> bool:
     user = c.get("user") or {}
     return user.get("type") == "User" and c.get("author_association") in TRUSTED
@@ -91,7 +95,12 @@ def _trusted(c: dict) -> bool:
 
 def _head_is(api: Api, repo: str, pr: int, head: str) -> bool:
     pull = api(f"repos/{repo}/pulls/{pr}")
-    return isinstance(pull, dict) and (pull.get("head") or {}).get("sha") == head
+    pr_head = pull.get("head") if isinstance(pull, dict) else None
+    if pr_head is None:  # missing or null: not this head
+        return False
+    if not isinstance(pr_head, dict):  # also false, 0, [] or ""
+        raise TypeError("unexpected PR head")  # main prints a fixed message
+    return pr_head.get("sha") == head
 
 
 def collect(repo: str, pr: int, head: str, api: Api | None = None,
@@ -110,16 +119,25 @@ def collect(repo: str, pr: int, head: str, api: Api | None = None,
         return record
     record["status"] = "missing"
     latest: dict[int, dict[str, str]] = {}  # most recently created valid response per person
+    if not all(isinstance(c, dict) and _positive_id(c.get("id")) for c in comments):
+        raise TypeError("unexpected comment id")  # main prints a fixed message
     for c in sorted(comments, key=lambda c: c["id"]):
-        fields = parse(c.get("body") or "")
+        body, user = c.get("body"), c.get("user")
+        body = "" if body is None else body  # only missing or null means absent
+        user = {} if user is None else user
+        if not isinstance(body, str) or not isinstance(user, dict):
+            raise TypeError("unexpected comment")
+        fields = parse(body)
         if fields is None:
             continue  # not feedback
         if not _trusted(c):
             record["ignored"] += 1
         elif fields["head"] != head:
             record["stale"] += 1
+        elif not _positive_id(user.get("id")):
+            raise TypeError("unexpected comment author")
         else:
-            latest[c["user"]["id"]] = fields
+            latest[user["id"]] = fields
     responses = list(latest.values())
     record["responses"] = len(responses)
     if not responses:
