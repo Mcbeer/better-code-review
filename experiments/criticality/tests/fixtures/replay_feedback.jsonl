@@ -1,0 +1,4 @@
+{"repo": "octo/demo", "pr": 1, "head_sha": "1111111111111111111111111111111111111111", "status": "ok", "shown": "would_approve", "human": "would_approve", "responses": 1, "stale": 0, "ignored": 0}
+{"repo": "octo/demo", "pr": 2, "head_sha": "2222222222222222222222222222222222222222222222222222222222222222", "status": "ok", "shown": "hold", "human": "hold", "responses": 1, "stale": 0, "ignored": 0}
+{"repo": "octo/demo", "pr": 3, "head_sha": "3333333333333333333333333333333333333333", "status": "ok", "shown": "hold", "human": "unsure", "responses": 1, "stale": 0, "ignored": 0}
+{"repo": "octo/demo", "pr": 5, "head_sha": "5555555555555555555555555555555555555555", "status": "conflicting", "shown": null, "human": null, "responses": 2, "stale": 0, "ignored": 0}
