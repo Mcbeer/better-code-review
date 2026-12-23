@@ -308,7 +308,8 @@ Python and `gh api` GET requests; the `gh` login needs read access):
 python -m pilot.feedback --repo owner/name --pr 7 --head <full head SHA> [--include-reasons]
 ```
 
-It prints one JSON record: repo, PR, head SHA, `status`, `shown`, `human` and
+It prints one JSON record on one line, so `>> feedback.jsonl` appends a JSONL
+record for later replay: repo, PR, head SHA, `status`, `shown`, `human` and
 counts (`responses`, `stale`, `ignored`). Reason text is left out by default.
 `--include-reasons` adds `reasons` for an `ok` result; it is arbitrary text
 from PR comments and can hold anything a person typed, so keep it private.
@@ -322,7 +323,8 @@ Status:
   read (a push during the read also gives this); no feedback is reported.
 
 Only PR conversation comments in exactly this form count, from a `User` with
-OWNER, MEMBER or COLLABORATOR association; the newest per person wins. Bots and
+OWNER, MEMBER or COLLABORATOR association; the most recently created valid
+comment per person wins (by comment ID; an edit does not reorder it). Bots and
 other authors are counted as `ignored`. Comment text is only parsed, never run.
 Merges, reactions, review approvals and file labels are not feedback. The
 record has no author names, comment bodies or patches. Limits: `shown` is what

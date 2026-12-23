@@ -109,6 +109,16 @@ def test_rejects_bad_inputs(args):
         feedback.collect(*args, api=_api([]))
 
 
+@pytest.mark.parametrize("repo", ["./r", "../r", "o/.", "o/..", ".../r", "o/..."])
+def test_rejects_dot_only_repo_parts_before_any_request(repo):
+    def api(path):
+        raise AssertionError(f"unexpected request {path}")
+
+    with pytest.raises(ValueError):
+        feedback.collect(repo, 7, HEAD, api)
+    assert feedback._REPO.fullmatch("o.x/.r") and feedback._REPO.fullmatch("o/r..")
+
+
 def test_cli_reports_errors_without_output(capsys, monkeypatch):
     monkeypatch.setattr(feedback, "gh_api", lambda path: {"head": None} if "pulls" in path else [{}])
     assert feedback.main(["--repo", "o/r", "--pr", "7", "--head", HEAD]) == 0
@@ -118,6 +128,8 @@ def test_cli_reports_errors_without_output(capsys, monkeypatch):
     assert feedback.main(["--repo", "o/r", "--pr", "7", "--head", HEAD]) == 0
     assert "reasons" not in json.loads(capsys.readouterr().out)
     assert feedback.main(["--repo", "o/r", "--pr", "7", "--head", HEAD, "--include-reasons"]) == 0
-    assert json.loads(capsys.readouterr().out)["reasons"] == ["why"]
+    out = capsys.readouterr().out
+    assert out.endswith("}\n") and out.count("\n") == 1  # one JSONL record
+    assert json.loads(out)["reasons"] == ["why"]
     assert feedback.main(["--repo", "bad", "--pr", "7", "--head", HEAD]) == 1
     assert capsys.readouterr().out == ""

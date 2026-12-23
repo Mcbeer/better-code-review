@@ -30,7 +30,7 @@ HUMAN = ("would_approve", "hold", "unsure")
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 KEYS = ("head", "shown", "human", "reason")
 PER_PAGE, MAX_PAGES, MAX_REASON = 100, 50, 200
-_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_REPO = re.compile(r"(?!\.+/)[A-Za-z0-9_.-]+/(?!\.+$)[A-Za-z0-9_.-]+")  # no `.`/`..` parts
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # SHA-1 or SHA-256 object names
 
 Api = Callable[[str], object]
@@ -102,7 +102,7 @@ def collect(repo: str, pr: int, head: str, api: Api | None = None,
     if not _head_is(api, repo, pr, head):  # a push during the read invalidates it
         return record
     record["status"] = "missing"
-    latest: dict[int, dict[str, str]] = {}  # newest valid response per person
+    latest: dict[int, dict[str, str]] = {}  # most recently created valid response per person
     for c in sorted(comments, key=lambda c: c["id"]):
         fields = parse(c.get("body") or "")
         if fields is None:
@@ -143,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, TypeError):
         print("error: unexpected API response", file=sys.stderr)
         return 1
-    print(json.dumps(record, indent=2))
+    print(json.dumps(record))  # one line (ASCII escapes), so `>>` builds JSONL
     return 0
 
 
