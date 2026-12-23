@@ -65,6 +65,28 @@ impl Default for Policy {
     }
 }
 
+impl Policy {
+    /// The same checks as the CLI: a floor of 1-100 and clean protected paths.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=100).contains(&self.min_coverage) {
+            return Err("min_coverage must be 1-100".into());
+        }
+        self.protected
+            .iter()
+            .try_for_each(|p| protected_path(p).map(drop))
+    }
+}
+
+/// A clean repository-relative path: no leading `/`, no `.` or `..` parts.
+/// Returns it without a leading `./` or trailing `/`.
+pub fn protected_path(s: &str) -> Result<String, String> {
+    let p = s.strip_prefix("./").unwrap_or(s).trim_end_matches('/');
+    if p.is_empty() || s.starts_with('/') || p.split('/').any(|c| matches!(c, "" | "." | "..")) {
+        return Err("need a repository-relative path such as `src/auth`".into());
+    }
+    Ok(p.to_string())
+}
+
 /// Path components after lexical cleanup: `a/./b//c/../d` gives `a b d`.
 fn components(path: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -115,7 +137,17 @@ pub fn decide(report: &Report, ci: Option<CiStatus>) -> Decision {
 }
 
 /// [`decide`] with a trusted policy: a coverage floor and protected paths.
+/// An invalid policy holds with one `invalid_policy` reason and checks nothing else.
 pub fn decide_with(report: &Report, ci: Option<CiStatus>, policy: &Policy) -> Decision {
+    if let Err(e) = policy.validate() {
+        let reasons = vec![reason("invalid_policy", None, e)];
+        return Decision {
+            dry_run: true,
+            decision: Verdict::Hold,
+            ci,
+            reasons,
+        };
+    }
     let mut holds = Vec::new();
     let mut passes = Vec::new();
     match ci {
@@ -429,6 +461,35 @@ mod tests {
         let zero = report(diff, Some(&lcov("DA:1,0\n")));
         assert_eq!(with(&zero, 1, &[]), ["insufficient_proof"]);
         assert_eq!(with(&report(diff, None), 1, &[]), ["insufficient_proof"]);
+    }
+
+    #[test]
+    fn invalid_policy_holds_before_any_ratio() {
+        let diff = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x();\n+a();\n";
+        let r = report(diff, Some("SF:src/a.rs\nDA:1,1\nend_of_record\n"));
+        assert_eq!(with(&r, 100, &["./src/"]), ["protected_path"]);
+        for (floor, path) in [
+            (0, "src"),
+            (101, "src"),
+            (u64::MAX, "src"),
+            (80, ""),
+            (80, "/etc"),
+            (80, "a/../b"),
+        ] {
+            let d = decide_with(
+                &r,
+                Some(CiStatus::Passed),
+                &Policy {
+                    min_coverage: floor,
+                    protected: vec![path.into()],
+                },
+            );
+            assert_eq!(
+                (d.decision, codes(&d)),
+                (Verdict::Hold, vec!["invalid_policy"]),
+                "{floor} {path}"
+            );
+        }
     }
 
     #[test]

@@ -59,7 +59,7 @@ struct Args {
     min_coverage: Option<u64>,
 
     /// Repository-relative file or directory that always holds `--format decision`. Repeat for more.
-    #[arg(long, value_name = "PATH", value_parser = repo_relative)]
+    #[arg(long, value_name = "PATH", value_parser = decision::protected_path)]
     protected_path: Vec<String>,
 
     /// Coverage report (LCOV, Go coverprofile or Cobertura XML). Repeat for more reports.
@@ -124,15 +124,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// A clean repository-relative path: no leading `/`, no `.` or `..` parts.
-fn repo_relative(s: &str) -> Result<String, String> {
-    let p = s.strip_prefix("./").unwrap_or(s).trim_end_matches('/');
-    if p.is_empty() || s.starts_with('/') || p.split('/').any(|c| matches!(c, "" | "." | "..")) {
-        return Err("need a repository-relative path such as `src/auth`".into());
-    }
-    Ok(p.to_string())
 }
 
 fn run(mut args: Args) -> Result<String, Box<dyn std::error::Error>> {
