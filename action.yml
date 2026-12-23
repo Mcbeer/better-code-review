@@ -42,7 +42,7 @@ runs:
       shell: bash
       env:
         # Keep equal to the release tag of this action.
-        VERSION: v0.1.0
+        VERSION: v0.1.1
         RELEASE_REPO: Mcbeer/better-code-review
       run: |
         archive="better-code-review-x86_64-unknown-linux-musl.tar.gz"
@@ -161,13 +161,16 @@ runs:
           const maxLen = 65000;
           const notice = '\n\n_(Report truncated to fit GitHub comment size limit.)_';
 
+          // Close an open code fence and open <details> blocks, each with its
+          // own indent and a blank line before </details>, so list items keep
+          // their nesting. openDetails holds { indent, start } per open block.
           function closingFor(openFenceIndent, openFenceLen, openDetails) {
             let closing = '';
             if (openFenceLen > 0) {
               closing += '\n' + openFenceIndent + '`'.repeat(openFenceLen);
             }
-            if (openDetails > 0) {
-              closing += '\n</details>'.repeat(openDetails);
+            for (let i = openDetails.length - 1; i >= 0; i--) {
+              closing += '\n\n' + openDetails[i].indent + '</details>';
             }
             return closing;
           }
@@ -181,7 +184,7 @@ runs:
             let keptLen = 0;
             let openFenceIndent = '';
             let openFenceLen = 0;
-            let openDetails = 0;
+            let openDetails = [];
 
             for (const line of lines) {
               let nextFenceIndent = openFenceIndent;
@@ -190,13 +193,14 @@ runs:
 
               if (openFenceLen === 0) {
                 const openMatch = line.match(/^( {0,3})(`{3,})([^`]*)$/);
+                const detailsMatch = line.match(/^(\s*)<details>\s*$/i);
                 if (openMatch) {
                   nextFenceIndent = openMatch[1];
                   nextFenceLen = openMatch[2].length;
-                } else if (/^\s*<details>\s*$/i.test(line)) {
-                  nextDetails += 1;
+                } else if (detailsMatch) {
+                  nextDetails = [...openDetails, { indent: detailsMatch[1], start: kept.length }];
                 } else if (/^\s*<\/details>\s*$/i.test(line)) {
-                  nextDetails = Math.max(0, nextDetails - 1);
+                  nextDetails = openDetails.slice(0, -1);
                 }
               } else {
                 const closeMatch = line.match(/^( {0,3})(`{3,})[ \t]*$/);
@@ -219,11 +223,33 @@ runs:
               openDetails = nextDetails;
             }
 
+            // Drop a drawer cut before its content, then trailing blank lines.
+            const isFiller = (l) => l.trim() === '' || /^\s*<summary>.*<\/summary>\s*$/i.test(l);
+            while (
+              openFenceLen === 0 &&
+              openDetails.length > 0 &&
+              kept.slice(openDetails[openDetails.length - 1].start + 1).every(isFiller)
+            ) {
+              kept.length = openDetails[openDetails.length - 1].start;
+              openDetails = openDetails.slice(0, -1);
+            }
+            while (kept.length > 0 && kept[kept.length - 1].trim() === '') {
+              kept.pop();
+            }
+
             return kept.join('\n') + closingFor(openFenceIndent, openFenceLen, openDetails) + notice;
           }
 
+          // One link to the native Files changed page, under the report title.
+          function withFilesLink(report, url) {
+            const link = `[View changes on GitHub](${url})\n\n`;
+            const split = report.startsWith('## ') ? report.indexOf('\n\n') + 2 : 0;
+            return split > 1 ? report.slice(0, split) + link + report.slice(split) : link + report;
+          }
+
           const raw = fs.readFileSync(process.env.REPORT_PATH, 'utf8');
-          const body = truncateMarkdown(marker + raw, maxLen);
+          const filesUrl = `${context.serverUrl}/${owner}/${repo}/pull/${pull_number}/files`;
+          const body = truncateMarkdown(marker + withFilesLink(raw, filesUrl), maxLen);
 
           const comments = await github.paginate(github.rest.issues.listComments, {
             owner,
