@@ -45,8 +45,9 @@ pub struct Decision {
     pub reasons: Vec<Reason>,
 }
 
-/// Trusted review policy from the CLI. It can only add holds to the default
-/// rules; it cannot override CI, hard signals or missing evidence.
+/// Trusted review policy from the CLI. A floor above the default and protected
+/// paths add holds; a floor below the default can pass a measured `partial`
+/// file. It cannot override CI, hard signals, unusable input or missing evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     /// Minimum changed-line coverage percent (1-100) for a production file.
@@ -160,7 +161,6 @@ pub fn decide_with(report: &Report, ci: Option<CiStatus>, policy: &Policy) -> De
         }
         let status = f.proof.status;
         let cov = f.proof.coverage.as_ref().filter(|c| c.executable() > 0);
-        let meets_floor = cov.is_some_and(|c| c.reaches(policy.min_coverage));
         if status == ProofStatus::NotApplicable {
             if unusable.is_none() && !is_exempt(f) {
                 let detail = "no test proof applies to this file type";
@@ -175,20 +175,31 @@ pub fn decide_with(report: &Report, ci: Option<CiStatus>, policy: &Policy) -> De
                     c.covered
                 )
             });
-            let verified = status == ProofStatus::Verified;
-            match (verified, meets_floor, measured) {
-                (true, false, Some(m)) => holds.push(reason("coverage_below_floor", path, m)),
-                (false, false, m) => {
+            // Only measured coverage counts, whatever the status claims.
+            let meets_floor = cov.is_some_and(|c| c.reaches(floor));
+            match (status, measured) {
+                (ProofStatus::Verified, Some(_)) if meets_floor => {}
+                (ProofStatus::Verified, Some(m)) => {
+                    holds.push(reason("coverage_below_floor", path, m))
+                }
+                // Only a floor below the default can pass a partial file.
+                (ProofStatus::Partial, Some(m)) if meets_floor => {
+                    passes.push(reason("coverage_floor_met", path, m))
+                }
+                (_, m) => {
                     let status = serde_json::to_value(status).expect("status serializes");
                     let status = status.as_str().unwrap_or_default();
-                    let detail = m.map_or(format!("test proof is {status}"), |m| {
-                        format!("test proof is {status}: {m}")
-                    });
+                    let claims =
+                        matches!(f.proof.status, ProofStatus::Verified | ProofStatus::Partial);
+                    let detail = match m {
+                        Some(m) => format!("test proof is {status}: {m}"),
+                        None if claims => {
+                            format!("test proof is {status}: no measured changed lines")
+                        }
+                        None => format!("test proof is {status}"),
+                    };
                     holds.push(reason("insufficient_proof", path, detail));
                 }
-                // Only a floor below the default can pass an unverified file.
-                (false, true, Some(m)) => passes.push(reason("coverage_floor_met", path, m)),
-                _ => {}
             }
         }
     }
@@ -418,6 +429,26 @@ mod tests {
         let zero = report(diff, Some(&lcov("DA:1,0\n")));
         assert_eq!(with(&zero, 1, &[]), ["insufficient_proof"]);
         assert_eq!(with(&report(diff, None), 1, &[]), ["insufficient_proof"]);
+    }
+
+    #[test]
+    fn mismatched_proof_from_a_caller_holds() {
+        let diff = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x();\n+a();\n";
+        let good = report(diff, Some("SF:src/a.rs\nDA:1,1\nend_of_record\n"));
+        let mut no_lines = good.clone();
+        no_lines.files[0].proof.coverage = None; // "verified" without measurement
+        let d = decide(&no_lines, Some(CiStatus::Passed));
+        assert_eq!(codes(&d), ["insufficient_proof"]);
+        assert_eq!(
+            d.reasons[0].detail,
+            "test proof is verified: no measured changed lines"
+        );
+        // A lower floor passes only `partial`, not other states with coverage.
+        for status in [ProofStatus::Untested, ProofStatus::ChangedTestsOnly] {
+            let mut r = good.clone();
+            r.files[0].proof.status = status;
+            assert_eq!(with(&r, 1, &[]), ["insufficient_proof"], "{status:?}");
+        }
     }
 
     #[test]
