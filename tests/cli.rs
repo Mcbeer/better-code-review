@@ -145,11 +145,13 @@ fn markdown_is_default_and_bucketed() {
     assert!(md.starts_with("## Change risk report"));
     let high = md.find("### High risk").unwrap();
     let medium = md.find("### Medium risk").unwrap();
-    let low = md.find("<details>").unwrap();
+    let low = md.find("<details>\n<summary>Low risk").unwrap();
     assert!(high < medium && medium < low);
-    // High files show their hunks and reasons.
+    // High files show their reasons, with the hunks in a closed drawer.
     assert!(md.contains("deleted guard/check: `if err != nil`"));
-    assert!(md.contains("```diff\n@@ -20,6 +20,3 @@"));
+    assert!(md.contains(
+        "<details>\n<summary>Show diff (7 lines)</summary>\n\n```diff\n@@ -20,6 +20,3 @@"
+    ));
     assert!(md.contains(
         "- `Cargo.toml` — Risk: Medium (30) · Cost: Low (1): dependency manifest: `Cargo.toml`\n"
     ));
@@ -948,7 +950,9 @@ fn llm_summary_is_opt_in() {
     assert!(md[ai_start..ai_end].contains(&indented), "{md}");
     assert!(!md[ai_end..].contains(&diff), "{md}");
     let note = format!("_Diff of hunk `{hunk_header}` is shown in the AI summary above._\n");
-    let without_ai = format!("{}{}", &md[..ai_start], &md[ai_end..]).replace(&note, &diff);
+    let drawer =
+        format!("<details>\n<summary>Show diff (7 lines)</summary>\n\n{diff}\n</details>\n");
+    let without_ai = format!("{}{}", &md[..ai_start], &md[ai_end..]).replace(&note, &drawer);
     assert_eq!(without_ai, offline_md);
 }
 

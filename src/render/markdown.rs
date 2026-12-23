@@ -1,9 +1,10 @@
 //! Markdown renderer for PR descriptions.
 //!
 //! - Verdict: one deterministic triage line under the title.
-//! - AI summary (opt-in): each behavioral change with its diff hunks.
-//! - High: diff hunks plus reasons; hunks already in the AI summary are not
-//!   repeated.
+//! - AI summary (opt-in): each behavioral change with its diff hunks in a
+//!   collapsed `<details>` block.
+//! - High: reasons and hunk findings, then the diff hunks in one collapsed
+//!   `<details>` block; hunks already in the AI summary are not repeated.
 //! - Medium: one summary line with a link and reasons.
 //! - Low: collapsed in a `<details>` block.
 
@@ -19,9 +20,6 @@ use crate::signal::{Tier, code};
 
 /// Maximum diff lines shown for one High-risk file or one AI change.
 const MAX_PATCH_LINES: usize = 200;
-/// Diffs of an AI change up to this many lines are shown inline; longer
-/// ones are collapsed.
-const INLINE_DIFF_LINES: usize = 30;
 /// Maximum missed line numbers or existing test files listed in a proof line.
 const MAX_LISTED: usize = 10;
 
@@ -109,6 +107,8 @@ fn high_file(out: &mut String, f: &FileReport, link_base: Option<&str>, shown_in
     }
     let mut budget = MAX_PATCH_LINES;
     let mut hidden = 0;
+    let mut shown_lines = 0;
+    let mut patches = String::new();
     for h in ranked_hunks(f) {
         let in_ai = shown_in_ai.contains(&(f.path.as_str(), h.index));
         let lines = h.patch.lines().count();
@@ -131,19 +131,26 @@ fn high_file(out: &mut String, f: &FileReport, link_base: Option<&str>, shown_in
         }
         let take = lines.min(budget);
         budget -= take;
+        shown_lines += take;
         if take == lines {
             let fence = fence_for(&h.patch);
-            let _ = writeln!(out, "{fence}diff\n{}\n{fence}\n", h.patch);
+            let _ = writeln!(patches, "{fence}diff\n{}\n{fence}\n", h.patch);
         } else {
             let preview: Vec<&str> = h.patch.lines().take(take).collect();
             let preview = preview.join("\n");
             let fence = fence_for(&preview);
             let _ = writeln!(
-                out,
+                patches,
                 "{fence}diff\n{preview}\n{fence}\n\n_... (truncated, {} more lines)_\n",
                 lines - take
             );
         }
+    }
+    if !patches.is_empty() {
+        let _ = writeln!(
+            out,
+            "<details>\n<summary>Show diff ({shown_lines} lines)</summary>\n\n{patches}</details>\n"
+        );
     }
     if hidden > 0 {
         let _ = writeln!(out, "_{hidden} more hunk(s) not shown._\n");
@@ -315,7 +322,7 @@ fn change_hunks<'a>(
     out
 }
 
-/// Diff fences for the hunks: inline when short, else in a `<details>` block.
+/// Diff fences for the hunks, in a collapsed `<details>` block.
 /// A file label precedes each hunk when the hunks span more than one file.
 /// Every line is indented 2 spaces so it stays inside the change's list item.
 fn embed_hunks(out: &mut String, hunks: &[(&FileReport, &HunkReport)]) {
@@ -332,11 +339,8 @@ fn embed_hunks(out: &mut String, hunks: &[(&FileReport, &HunkReport)]) {
         let _ = writeln!(body, "{fence}diff\n{}\n{fence}\n", h.patch);
     }
     let lines: usize = hunks.iter().map(|(_, h)| h.patch.lines().count()).sum();
-    if lines > INLINE_DIFF_LINES {
-        body = format!(
-            "<details>\n<summary>Show diff ({lines} lines)</summary>\n\n{body}</details>\n\n"
-        );
-    }
+    let body =
+        format!("<details>\n<summary>Show diff ({lines} lines)</summary>\n\n{body}</details>\n\n");
     out.push('\n');
     for line in body.split_inclusive('\n') {
         if line != "\n" {
@@ -604,13 +608,14 @@ mod tests {
         assert!(md.contains("**3 files** · Risk: High 1 · Medium 1 · Low 1 (total 85) · Cost: High 0 · Medium 0 · Low 3 (total 3)"), "{md}");
         assert!(md.contains("### High risk\n\n#### `high.rs` — Risk: High (60) · Cost: Low (1)\n"));
         assert!(md.contains("- deleted guard\n- Review cost: 2 changed lines (+1)\n"));
-        assert!(md.contains("```diff\n@@ -3,2 +3,2 @@\n ctx\n-old\n+new\n```"));
+        assert!(md.contains("(untested high risk)**\n\nHunk `@@ -3,2 +3,2 @@`: deleted guard\n\n<details>\n<summary>Show diff (4 lines)</summary>\n\n```diff\n@@ -3,2 +3,2 @@\n ctx\n-old\n+new\n```\n\n</details>\n\n### Medium risk"), "{md}");
         assert!(
             md.contains("### Medium risk\n\n- `mid.rs` — Risk: Medium (25) · Cost: Low (1): altered control flow (L3–4)")
         );
         assert!(md.contains("<details>\n<summary>Low risk (1 files)</summary>\n\n- `low.rs` — Risk: Low (0) · Cost: Low (1): no risk signals"));
         assert!(md.trim_end().ends_with("</details>"));
-        let medium = &md[md.find("### Medium risk").unwrap()..md.find("<details>").unwrap()];
+        let medium =
+            &md[md.find("### Medium risk").unwrap()..md.find("<details>\n<summary>Low").unwrap()];
         assert!(!medium.contains("```"), "medium has no diff: {medium}");
         assert!(!medium.contains("@@"), "medium has no diff: {medium}");
     }
@@ -667,7 +672,7 @@ mod tests {
         assert!(md.contains("- Review cost: 2 changed lines (+1)\n- Test proof: UNTESTED — 0/1 changed lines covered (0%); missed L4 **(untested high risk)**\n"), "{md}");
         assert!(md.contains("altered control flow (L3–4)\n  - Test proof: Verified — 1/1 changed lines covered (100%)\n"), "{md}");
         // Low files have no proof line.
-        let low = &md[md.find("<details>").unwrap()..];
+        let low = &md[md.find("<details>\n<summary>Low").unwrap()..];
         assert!(!low.contains("Test proof"), "{low}");
     }
 
@@ -792,16 +797,15 @@ mod tests {
     }
 
     #[test]
-    fn embeds_short_hunk_inline_and_skips_it_in_high_risk() {
+    fn collapses_short_ai_hunk_and_skips_it_in_high_risk() {
         let mut r = report();
         r.llm_summary = ai(vec![change(&[], &["high.rs:L3-L4"])], vec![]);
         let md = render(&r, Some("https://x/blob/abc"));
         let ai_part = &md[md.find("### AI summary").unwrap()..md.find("### High risk").unwrap()];
         assert!(
-            ai_part.contains("- **a:** s — [`high.rs:L3-L4`](https://x/blob/abc/high.rs#L3-L4)\n\n  ```diff\n  @@ -3,2 +3,2 @@\n   ctx\n  -old\n  +new\n  ```\n"),
+            ai_part.contains("- **a:** s — [`high.rs:L3-L4`](https://x/blob/abc/high.rs#L3-L4)\n\n  <details>\n  <summary>Show diff (4 lines)</summary>\n\n  ```diff\n  @@ -3,2 +3,2 @@\n   ctx\n  -old\n  +new\n  ```\n\n  </details>\n"),
             "{ai_part}"
         );
-        assert!(!ai_part.contains("<details>"), "{ai_part}");
         let high = &md[md.find("### High risk").unwrap()..md.find("### Medium risk").unwrap()];
         assert!(high.contains("- deleted guard"), "{high}");
         assert!(
@@ -809,6 +813,7 @@ mod tests {
             "{high}"
         );
         assert!(!high.contains("```diff"), "no duplicate hunk: {high}");
+        assert!(!high.contains("<details>"), "no empty drawer: {high}");
         assert_eq!(md.matches("+new\n").count(), 1, "{md}");
     }
 
@@ -826,7 +831,7 @@ mod tests {
         );
         let md = render(&r, None);
         assert!(
-            md.contains("- **a:** s — `low.rs`\n\n  ```diff\n  @@ -3,2 +3,2 @@\n   ctx\n  -old\n  +new\n  ```\n\n- **a:** s — `big.rs`\n\n  <details>\n  <summary>Show diff (41 lines)</summary>\n\n  ```diff\n  @@ -1,0 +1,40 @@\n  +x0\n"),
+            md.contains("- **a:** s — `low.rs`\n\n  <details>\n  <summary>Show diff (4 lines)</summary>\n\n  ```diff\n  @@ -3,2 +3,2 @@\n   ctx\n  -old\n  +new\n  ```\n\n  </details>\n\n- **a:** s — `big.rs`\n\n  <details>\n  <summary>Show diff (41 lines)</summary>\n\n  ```diff\n  @@ -1,0 +1,40 @@\n  +x0\n"),
             "{md}"
         );
         assert!(
@@ -973,6 +978,75 @@ mod tests {
         assert!(risky < minor, "{high}");
         // The minor hunk gets the rest of the budget as a preview.
         assert!(high.contains("_... (truncated, 3 more lines)_"), "{high}");
+    }
+
+    #[test]
+    fn long_high_file_collapses_all_diffs_in_one_drawer() {
+        struct ByHunk;
+        impl Detector for ByHunk {
+            fn detect(&self, file: &FileDiff) -> Vec<Signal> {
+                if file.path() != "long.rs" {
+                    return Vec::new();
+                }
+                vec![
+                    Signal::file("t", 60, "risky file"),
+                    Signal::file("t", 2, "minor finding").in_hunk(0),
+                    Signal::file("t", 5, "hunk finding").in_hunk(1),
+                ]
+            }
+        }
+        let body: String = (0..300).map(|i| format!("+q{i} ```\n")).collect();
+        let diff = format!(
+            "--- a/long.rs\n+++ b/long.rs\n@@ -1,0 +1,300 @@\n{body}@@ -900 +1200 @@\n-old\n+new\n{}",
+            file("low.rs")
+        );
+        let r = Scorer::new(vec![Box::new(ByHunk)]).score(&parse(&diff).unwrap());
+        let md = render(&r, Some("https://x/blob/abc"));
+        let high =
+            &md[md.find("### High risk").unwrap()..md.find("<details>\n<summary>Low").unwrap()];
+        // Link, reasons, proof and hunk findings stay visible above one closed drawer.
+        let drawer = high
+            .find("<details>\n<summary>Show diff (200 lines)</summary>\n\n")
+            .expect(high);
+        let visible = &high[..drawer];
+        assert!(
+            visible.contains("[`long.rs`](https://x/blob/abc/long.rs"),
+            "{high}"
+        );
+        assert!(visible.contains("- risky file\n"), "{high}");
+        assert!(visible.contains("- Test proof:"), "{high}");
+        assert!(
+            visible.ends_with("Hunk `@@ -900 +1200 @@`: hunk finding\n\nHunk `@@ -1,0 +1,300 @@`: minor finding\n\n"),
+            "{high}"
+        );
+        assert!(!visible.contains("```"), "{visible}");
+        assert_eq!(high.matches("<details>").count(), 1, "{high}");
+        assert_eq!(high.matches("</details>").count(), 1, "{high}");
+        assert!(!high.contains("<details open"), "{high}");
+        // The riskier hunk first, then a truncated preview with a safe fence.
+        let inside = &high[drawer..];
+        assert!(inside.contains("\n\n```diff\n@@ -900 +1200 @@\n-old\n+new\n```\n\n````diff\n@@ -1,0 +1,300 @@\n+q0 ```\n"), "{inside}");
+        assert!(
+            inside
+                .contains("+q195 ```\n````\n\n_... (truncated, 104 more lines)_\n\n</details>\n\n"),
+            "{inside}"
+        );
+        assert!(high.ends_with("</details>\n\n"), "{high}");
+    }
+
+    #[test]
+    fn binary_high_file_has_no_drawer() {
+        struct High;
+        impl Detector for High {
+            fn detect(&self, _: &FileDiff) -> Vec<Signal> {
+                vec![Signal::file("t", 60, "risky")]
+            }
+        }
+        let diff = "diff --git a/b.bin b/b.bin\nBinary files a/b.bin and b/b.bin differ\n";
+        let r = Scorer::new(vec![Box::new(High)]).score(&parse(diff).unwrap());
+        let md = render(&r, None);
+        assert!(md.contains("_Binary file._\n"), "{md}");
+        assert!(!md.contains("<details>"), "{md}");
     }
 
     #[test]

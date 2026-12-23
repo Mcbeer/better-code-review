@@ -286,8 +286,16 @@ jobs:
               return kept.join('\n') + closingFor(openFenceLen, openDetails) + notice;
             }
 
+            // One link to the native Files changed page, under the report title.
+            function withFilesLink(report, url) {
+              const link = `[View changes on GitHub](${url})\n\n`;
+              const split = report.startsWith('## ') ? report.indexOf('\n\n') + 2 : 0;
+              return split > 1 ? report.slice(0, split) + link + report.slice(split) : link + report;
+            }
+
             const raw = fs.readFileSync('_report/report.md', 'utf8');
-            const body = truncateMarkdown(marker + raw, maxLen);
+            // pr comes from the GitHub API for the verified PR number.
+            const body = truncateMarkdown(marker + withFilesLink(raw, `${pr.html_url}/files`), maxLen);
 
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner,

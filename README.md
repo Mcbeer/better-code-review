@@ -24,7 +24,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: Mcbeer/better-code-review@v0.1.0
+      - uses: Mcbeer/better-code-review@v0.1.1
 ```
 
 The action needs no checkout. It downloads the Linux x64 release binary of the same version, checks it against the release `SHA256SUMS.txt`, checks out the PR history into `.better-code-review-pr`, and posts or updates one PR comment with the default token. It skips non-`pull_request` events, fork PRs and `dependabot[bot]` PRs, and does not comment when the PR is closed or its head has moved. It uses no models, no secrets and never approves; inherited `BCR_LLM_*` settings are cleared. Optional `with: coverage-file: <workspace-relative path>` adds a coverage report made by earlier steps of the same job. Make that report from the exact PR head (`ref: ${{ github.event.pull_request.head.sha }}` in your checkout), not the default merge commit, or its line numbers can be wrong.
@@ -51,7 +51,7 @@ jobs:
       contents: read
       pull-requests: write
     with:
-      version: v0.1.0
+      version: v0.1.1
 ```
 
 - **Optional coverage**: Run your test job first (`needs: [test]`), upload an artifact, and pass `coverage-artifact` and `coverage-file` in `with:`.
