@@ -2,7 +2,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use better_code_review::decision::{self, CiStatus};
+use better_code_review::decision::{self, CiStatus, Policy};
 use better_code_review::llm::{
     self,
     config::{LlmConfig, LlmOptions, Secret},
@@ -53,6 +53,14 @@ struct Args {
     /// Known CI result for `--format decision`. Absent means unknown.
     #[arg(long, value_enum)]
     ci: Option<Ci>,
+
+    /// Minimum changed-line coverage percent for `--format decision` [default: 80].
+    #[arg(long, value_name = "PCT", value_parser = clap::value_parser!(u64).range(1..=100))]
+    min_coverage: Option<u64>,
+
+    /// Repository-relative file or directory that always holds `--format decision`. Repeat for more.
+    #[arg(long, value_name = "PATH", value_parser = repo_relative)]
+    protected_path: Vec<String>,
 
     /// Coverage report (LCOV, Go coverprofile or Cobertura XML). Repeat for more reports.
     #[arg(long, value_name = "PATH")]
@@ -118,10 +126,22 @@ fn main() -> ExitCode {
     }
 }
 
+/// A clean repository-relative path: no leading `/`, no `.` or `..` parts.
+fn repo_relative(s: &str) -> Result<String, String> {
+    let p = s.strip_prefix("./").unwrap_or(s).trim_end_matches('/');
+    if p.is_empty() || s.starts_with('/') || p.split('/').any(|c| matches!(c, "" | "." | "..")) {
+        return Err("need a repository-relative path such as `src/auth`".into());
+    }
+    Ok(p.to_string())
+}
+
 fn run(mut args: Args) -> Result<String, Box<dyn std::error::Error>> {
     let is_decision = matches!(args.format, Format::Decision);
     if args.ci.is_some() && !is_decision {
         return Err("--ci needs --format decision".into());
+    }
+    if (args.min_coverage.is_some() || !args.protected_path.is_empty()) && !is_decision {
+        return Err("--min-coverage and --protected-path need --format decision".into());
     }
     // Check the LLM settings before any work, so a bad flag fails fast.
     // The decision makes no LLM calls, so it ignores them.
@@ -156,7 +176,11 @@ fn run(mut args: Args) -> Result<String, Box<dyn std::error::Error>> {
                 Ci::Failed => CiStatus::Failed,
                 Ci::Pending => CiStatus::Pending,
             });
-            serde_json::to_string_pretty(&decision::decide(&report, ci))? + "\n"
+            let policy = Policy {
+                min_coverage: args.min_coverage.unwrap_or(Policy::default().min_coverage),
+                protected: args.protected_path,
+            };
+            serde_json::to_string_pretty(&decision::decide_with(&report, ci, &policy))? + "\n"
         }
     })
 }

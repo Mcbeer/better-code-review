@@ -69,3 +69,21 @@ unknown types. A risk tier alone does not hold; the exit
 status stays 0. Matching tests without coverage are not proof, so without
 `--coverage` changed production code always holds. A mode change together
 with content edits is not visible to the decision.
+
+Trusted policy flags (CLI only, never read from the PR) change the coverage
+rule and add protected paths. They cannot override CI, hard signals, unusable
+input or missing coverage:
+
+- `--min-coverage <1-100>` (default 80): each production file needs at least
+  this share of changed executable lines covered, as an exact ratio (2 of 3 is
+  66.7%, below 67). Missing coverage, zero measured lines and matching tests
+  alone never pass. A floor above 80 can hold a `verified` file
+  (`coverage_below_floor`). A floor below 80 relaxes the default: a `partial`
+  file that meets it passes, with a `coverage_floor_met` reason. Hold and pass
+  details give the covered lines and the floor. Risk scores and proof statuses
+  do not change.
+- `--protected-path <PATH>` (repeat): a repository-relative file or directory.
+  A file that is it, or is inside it, holds as `protected_path`; for a rename,
+  the old path counts too. Matching uses whole path parts after `.` and empty
+  parts are removed (`./docs/a.md` matches `docs`; `src/auth` does not match
+  `src/authz.rs`).

@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::detectors::is_test_file;
 use crate::diff::FileStatus;
 use crate::lang::Lang;
-use crate::proof::ProofStatus;
+use crate::proof::{ProofStatus, VERIFIED_PERCENT};
 use crate::score::{FileReport, Report};
 
 /// Docs that need no test proof.
@@ -45,6 +45,47 @@ pub struct Decision {
     pub reasons: Vec<Reason>,
 }
 
+/// Trusted review policy from the CLI. It can only add holds to the default
+/// rules; it cannot override CI, hard signals or missing evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    /// Minimum changed-line coverage percent (1-100) for a production file.
+    pub min_coverage: u64,
+    /// Repository-relative files or directories that always need a person.
+    pub protected: Vec<String>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            min_coverage: VERIFIED_PERCENT,
+            protected: Vec::new(),
+        }
+    }
+}
+
+/// Path components after lexical cleanup: `a/./b//c/../d` gives `a b d`.
+fn components(path: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => drop(out.pop()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The protected entry that `path` is, or is inside. Whole components only.
+fn protected_by<'a>(policy: &'a Policy, path: &str) -> Option<&'a str> {
+    let path = components(path);
+    policy.protected.iter().map(String::as_str).find(|p| {
+        let p = components(p);
+        !p.is_empty() && path.starts_with(&p)
+    })
+}
+
 fn reason(code: &'static str, path: Option<&str>, detail: impl Into<String>) -> Reason {
     let path = path.map(str::to_string);
     Reason {
@@ -69,7 +110,13 @@ fn has_edits(patch: &str) -> bool {
 /// Hold unless CI passed, every file has inspected content edits, no file or
 /// hunk has a hard signal, and every file is verified by coverage or exempt.
 pub fn decide(report: &Report, ci: Option<CiStatus>) -> Decision {
+    decide_with(report, ci, &Policy::default())
+}
+
+/// [`decide`] with a trusted policy: a coverage floor and protected paths.
+pub fn decide_with(report: &Report, ci: Option<CiStatus>, policy: &Policy) -> Decision {
     let mut holds = Vec::new();
+    let mut passes = Vec::new();
     match ci {
         Some(CiStatus::Passed) => {}
         Some(CiStatus::Failed) => holds.push(reason("ci_failed", None, "CI failed")),
@@ -103,16 +150,46 @@ pub fn decide(report: &Report, ci: Option<CiStatus>) -> Decision {
                 format!("{}: {}", s.detector, s.reason),
             ));
         }
+        let sides = std::iter::once(&f.path).chain(&f.old_path);
+        if let Some((side, p)) = sides
+            .filter_map(|s| Some((s, protected_by(policy, s)?)))
+            .next()
+        {
+            let detail = format!("{side} is protected by `{p}`");
+            holds.push(reason("protected_path", path, detail));
+        }
         let status = f.proof.status;
+        let cov = f.proof.coverage.as_ref().filter(|c| c.executable() > 0);
+        let meets_floor = cov.is_some_and(|c| c.reaches(policy.min_coverage));
         if status == ProofStatus::NotApplicable {
             if unusable.is_none() && !is_exempt(f) {
                 let detail = "no test proof applies to this file type";
                 holds.push(reason("uninspected_change", path, detail));
             }
-        } else if status != ProofStatus::Verified {
-            let status = serde_json::to_value(status).expect("status serializes");
-            let detail = format!("test proof is {}", status.as_str().unwrap_or_default());
-            holds.push(reason("insufficient_proof", path, detail));
+        } else {
+            let floor = policy.min_coverage;
+            let measured = cov.map(|c| {
+                let total = c.executable();
+                format!(
+                    "{}/{total} changed lines covered, floor {floor}%",
+                    c.covered
+                )
+            });
+            let verified = status == ProofStatus::Verified;
+            match (verified, meets_floor, measured) {
+                (true, false, Some(m)) => holds.push(reason("coverage_below_floor", path, m)),
+                (false, false, m) => {
+                    let status = serde_json::to_value(status).expect("status serializes");
+                    let status = status.as_str().unwrap_or_default();
+                    let detail = m.map_or(format!("test proof is {status}"), |m| {
+                        format!("test proof is {status}: {m}")
+                    });
+                    holds.push(reason("insufficient_proof", path, detail));
+                }
+                // Only a floor below the default can pass an unverified file.
+                (false, true, Some(m)) => passes.push(reason("coverage_floor_met", path, m)),
+                _ => {}
+            }
         }
     }
     if holds.is_empty() {
@@ -125,7 +202,9 @@ pub fn decide(report: &Report, ci: Option<CiStatus>) -> Decision {
             dry_run: true,
             decision: Verdict::WouldApprove,
             ci,
-            reasons: vec![reason("no_blockers", None, detail)],
+            reasons: std::iter::once(reason("no_blockers", None, detail))
+                .chain(passes)
+                .collect(),
         };
     }
     Decision {
@@ -286,5 +365,85 @@ mod tests {
         );
         let d = decide(&r, Some(CiStatus::Passed));
         assert!(codes(&d).contains(&"hard_signal"), "{:?}", d.reasons);
+    }
+
+    fn with(r: &Report, min_coverage: u64, protected: &[&str]) -> Vec<&'static str> {
+        let protected = protected.iter().map(|p| p.to_string()).collect();
+        let policy = Policy {
+            min_coverage,
+            protected,
+        };
+        let d = decide_with(r, Some(CiStatus::Passed), &policy);
+        d.reasons.iter().map(|r| r.code).collect()
+    }
+
+    #[test]
+    fn coverage_floor_uses_the_exact_ratio_and_needs_measured_lines() {
+        let diff = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,5 @@\n-x();\n+a();\n+b();\n+c();\n+d();\n+e();\n";
+        let lcov = |hits: &str| format!("SF:src/a.rs\n{hits}end_of_record\n");
+        let verified = report(
+            diff,
+            Some(&lcov("DA:1,1\nDA:2,1\nDA:3,1\nDA:4,1\nDA:5,0\n")),
+        );
+        assert_eq!(with(&verified, 80, &[]), ["no_blockers"]);
+        assert_eq!(with(&verified, 81, &[]), ["coverage_below_floor"]);
+        // 2 of 3 executable lines: 66.7%, not rounded to 67%.
+        let partial = report(diff, Some(&lcov("DA:1,1\nDA:2,1\nDA:3,0\n")));
+        let details = |floor| {
+            let policy = Policy {
+                min_coverage: floor,
+                ..Policy::default()
+            };
+            let d = decide_with(&partial, Some(CiStatus::Passed), &policy);
+            d.reasons
+                .into_iter()
+                .map(|r| (r.code, r.detail))
+                .collect::<Vec<_>>()
+        };
+        let (pass, hold) = (details(66), details(67));
+        assert_eq!(
+            pass[1],
+            (
+                "coverage_floor_met",
+                "2/3 changed lines covered, floor 66%".into()
+            )
+        );
+        assert_eq!(
+            hold,
+            [(
+                "insufficient_proof",
+                "test proof is partial: 2/3 changed lines covered, floor 67%".into()
+            )]
+        );
+        let zero = report(diff, Some(&lcov("DA:1,0\n")));
+        assert_eq!(with(&zero, 1, &[]), ["insufficient_proof"]);
+        assert_eq!(with(&report(diff, None), 1, &[]), ["insufficient_proof"]);
+    }
+
+    #[test]
+    fn protected_paths_match_whole_parts_and_the_old_rename_side() {
+        let doc = |p: &str| format!("--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-a\n+b\n");
+        let rename = "diff --git a/secret/x.md b/pub/x.md\nsimilarity index 50%\nrename from secret/x.md\nrename to pub/x.md\n--- a/secret/x.md\n+++ b/pub/x.md\n@@ -1 +1 @@\n-a\n+b\n";
+        let r = report(
+            &format!("{}{}{rename}", doc("docs/a.md"), doc("docsx/b.md")),
+            None,
+        );
+        assert_eq!(with(&r, 80, &["docsx/b", "doc"]), ["no_blockers"]);
+        assert_eq!(with(&r, 80, &["docs/", "docsx/b.md", "secret"]).len(), 3);
+        let d = decide_with(
+            &r,
+            Some(CiStatus::Passed),
+            &Policy {
+                protected: vec!["secret".into()],
+                ..Policy::default()
+            },
+        );
+        assert_eq!(d.reasons[0].path.as_deref(), Some("pub/x.md"));
+        assert_eq!(d.reasons[0].detail, "secret/x.md is protected by `secret`");
+        // Plain unified diffs can keep `./`; components still match.
+        let dotted = "--- ./docs/a.md\n+++ ./docs/a.md\n@@ -1 +1 @@\n-a\n+b\n--- ./secret/y.md\n+++ ./pub/y.md\n@@ -1 +1 @@\n-a\n+b\n";
+        let r = report(dotted, None);
+        assert_eq!(with(&r, 80, &["docs", "secret"]), ["protected_path"; 2]);
+        assert_eq!(with(&r, 80, &["pub/y.md"]), ["protected_path"]);
     }
 }

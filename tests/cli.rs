@@ -215,6 +215,23 @@ fn dry_run_decision_holds_and_needs_explicit_format() {
 }
 
 #[test]
+fn dry_run_policy_flags_are_checked() {
+    let args = ["--format", "decision", "--protected-path", "./src/"];
+    let d: Value = serde_json::from_str(&stdout(&args, "billing.diff")).unwrap();
+    let reasons = d["reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|r| r["code"] == "protected_path"), "{d}");
+    for bad in [
+        &["--format", "decision", "--min-coverage", "0"][..],
+        &["--format", "decision", "--min-coverage", "101"],
+        &["--format", "decision", "--protected-path", "../x"],
+        &["--format", "decision", "--protected-path", "/etc"],
+        &["--min-coverage", "90"],
+    ] {
+        assert!(!run(bad, "").status.success(), "{bad:?}");
+    }
+}
+
+#[test]
 fn dry_run_decision_ignores_incomplete_llm_settings() {
     let with_provider = |format: &str| {
         Command::new(env!("CARGO_BIN_EXE_better-code-review"))
