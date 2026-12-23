@@ -27,7 +27,15 @@ jobs:
       - uses: Mcbeer/better-code-review@v0.1.0
 ```
 
-The action needs no checkout. It downloads the Linux x64 release binary of the same version, checks it against the release `SHA256SUMS.txt`, checks out the PR history into `.better-code-review-pr`, and posts or updates one PR comment with the default token. It skips non-`pull_request` events, fork PRs and `dependabot[bot]` PRs, and does not comment when the PR is closed or its head has moved. It uses no models, no secrets and never approves. Optional `with: coverage-file: <workspace-relative path>` adds a coverage report made by earlier steps of the same job.
+The action needs no checkout. It downloads the Linux x64 release binary of the same version, checks it against the release `SHA256SUMS.txt`, checks out the PR history into `.better-code-review-pr`, and posts or updates one PR comment with the default token. It skips non-`pull_request` events, fork PRs and `dependabot[bot]` PRs, and does not comment when the PR is closed or its head has moved. It uses no models, no secrets and never approves; inherited `BCR_LLM_*` settings are cleared. Optional `with: coverage-file: <workspace-relative path>` adds a coverage report made by earlier steps of the same job. Make that report from the exact PR head (`ref: ${{ github.event.pull_request.head.sha }}` in your checkout), not the default merge commit, or its line numbers can be wrong.
+
+A composite action cannot set job concurrency. To stop two runs for one PR at the same time, add this to the job:
+
+```yaml
+    concurrency:
+      group: better-code-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+```
 
 ## GitHub Actions (reusable workflow)
 

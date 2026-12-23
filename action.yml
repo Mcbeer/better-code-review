@@ -100,6 +100,13 @@ runs:
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         LINK_BASE: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.head.sha }}
         COVERAGE_FILE: ${{ inputs.coverage-file }}
+        # Override any caller job or workflow LLM settings: an empty provider
+        # turns the LLM summary off, so the report makes no model calls.
+        BCR_LLM_PROVIDER: ''
+        BCR_LLM_MODEL: ''
+        BCR_LLM_ENDPOINT: ''
+        BCR_LLM_API_KEY: ''
+        BCR_LLM_AUTH: ''
       run: |
         args=(
           --repo "$GITHUB_WORKSPACE/.better-code-review-pr"
