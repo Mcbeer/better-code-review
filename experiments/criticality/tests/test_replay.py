@@ -34,6 +34,7 @@ def test_end_to_end_synthetic_replay():
     assert out["labels"]["candidate"] == {"correct_approvals": 0, "incorrect_approvals": 1,
                                           "correct_holds": 0, "unnecessary_holds": 1}
     assert out["unlabelled"] == {"missing": 1, "unsure": 1, "conflicting": 1}
+    assert out["input"]["unmatched_feedback"] == 0
     text = json.dumps(out)
     assert "a();" not in text and "SF:" not in text and "guide.md" not in text
 
@@ -46,7 +47,9 @@ def test_same_policy_changes_nothing():
 
 def test_policy_flags_are_data():
     assert replay.policy_flags(None, []) == []
-    for bad in [(0, []), (101, []), (None, ["--ci"]), (None, [""])]:
+    assert replay.policy_flags(None, ["./docs/"]) == ["--protected-path", "./docs/"]
+    for bad in [(0, []), (101, []), (None, ["--ci"]), (None, [""]), (None, ["/etc"]),
+                (None, ["a/../b"]), (None, [".."]), (None, ["./"]), (None, ["a//b"])]:
         with pytest.raises(ValueError):
             replay.policy_flags(*bad)
 
@@ -112,3 +115,39 @@ def test_cli_failure_is_an_error(tmp_path):
     cases = _write(tmp_path, "c.jsonl", [CASE])
     with pytest.raises(RuntimeError, match="exit 1"):
         replay.replay(Path("/bin/false"), cases, [], None)
+
+
+def test_non_object_rows_are_rejected(tmp_path):
+    for row in ["[1]", '"x"', "null", "3"]:
+        (tmp_path / "r.jsonl").write_text(row + "\n")
+        with pytest.raises(ValueError, match="not a JSON object"):
+            replay.load(tmp_path / "r.jsonl", replay._check_case)
+
+
+def test_timeout_fails_the_run(tmp_path, monkeypatch):
+    def run(args, **kw):
+        assert kw["timeout"] == replay.DECIDE_TIMEOUT_S
+        raise replay.subprocess.TimeoutExpired(args, kw["timeout"], output=b"SECRET")
+
+    monkeypatch.setattr(replay.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="^decision CLI timed out after 60s$"):
+        replay.replay(_fake_bin(tmp_path / "bcr", "hold"), _write(tmp_path, "c.jsonl", [CASE]), [])
+
+
+@pytest.mark.parametrize("stdout", ['{"decision": "approve", "reasons": []}', "not json",
+                                    '{"decision": "would_approve"}', '{"decision": "hold", "reasons": [1]}'])
+def test_unsupported_cli_response_fails_the_run(tmp_path, stdout):
+    fake = tmp_path / "bcr"
+    fake.write_text(f"#!/bin/sh\nprintf '%s' '{stdout}'\n")
+    fake.chmod(0o700)
+    with pytest.raises(RuntimeError, match="^unsupported decision CLI response$"):
+        replay.replay(fake, _write(tmp_path, "c.jsonl", [CASE]), [])
+
+
+def test_unmatched_feedback_is_counted_apart(tmp_path):
+    fb = {"repo": "o/r", "pr": 1, "head_sha": "a" * 40, "status": "ok", "human": "hold"}
+    other = {**fb, "head_sha": "b" * 40}  # another revision: no case to join
+    out = replay.replay(_fake_bin(tmp_path / "bcr", "hold"), _write(tmp_path, "c.jsonl", [CASE]),
+                        [], _write(tmp_path, "f.jsonl", [fb, other]))
+    assert out["input"]["unmatched_feedback"] == 1
+    assert out["labels"]["baseline"]["correct_holds"] == 1 and out["unlabelled"]["missing"] == 0

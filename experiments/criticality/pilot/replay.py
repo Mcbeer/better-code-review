@@ -28,6 +28,7 @@ DEFAULT_BIN = Path(__file__).resolve().parents[3] / "target" / "release" / "bett
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 CI = ("passed", "failed", "pending", None)
+DECIDE_TIMEOUT_S = 60  # per CLI run
 OUTCOMES = {("would_approve", "would_approve"): "correct_approvals",
             ("would_approve", "hold"): "incorrect_approvals",
             ("hold", "hold"): "correct_holds", ("hold", "would_approve"): "unnecessary_holds"}
@@ -41,7 +42,9 @@ def policy_flags(min_coverage: int | None, protected: list[str]) -> list[str]:
     """Candidate flags as argv items. Values are data, never a shell string."""
     if min_coverage is not None and not 1 <= min_coverage <= 100:
         raise ValueError("--min-coverage must be 1-100")
-    if any(not p or p.startswith("-") for p in protected):
+    parts = [p.removeprefix("./").rstrip("/").split("/") for p in protected]
+    if any(not p or p.startswith(("-", "/")) for p in protected) or any(
+            c in ("", ".", "..") for ps in parts for c in ps):
         raise ValueError("--protected-path must be a repository-relative path")
     flags = ["--min-coverage", str(min_coverage)] if min_coverage is not None else []
     for p in protected:
@@ -67,6 +70,8 @@ def load(path: Path, check) -> tuple[dict[tuple, dict], str]:
         if not line.strip():
             continue
         rec = json.loads(line)
+        if not isinstance(rec, dict):
+            raise ValueError(f"{path.name} line {n}: not a JSON object")
         key = _key(rec)
         check(rec)
         if key in out:
@@ -91,12 +96,22 @@ def decide(binary: Path, case: dict, flags: list[str]) -> dict:
             cov = Path(tmp) / "lcov.info"
             cov.write_text(case["lcov"], encoding="utf-8")
             args += ["--coverage", str(cov)]
-        out = subprocess.run(args, input=case["diff"].encode("utf-8"), capture_output=True,
-                             env={"LC_ALL": "C"}, cwd=tmp)
+        try:
+            out = subprocess.run(args, input=case["diff"].encode("utf-8"), capture_output=True,
+                                 env={"LC_ALL": "C"}, cwd=tmp, timeout=DECIDE_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"decision CLI timed out after {DECIDE_TIMEOUT_S}s") from None
     if out.returncode != 0:
         raise RuntimeError(f"decision CLI failed with exit {out.returncode}")
-    d = json.loads(out.stdout)
-    return {"decision": d["decision"], "codes": [r["code"] for r in d["reasons"]]}
+    try:  # anything unexpected fails the whole run; it never counts as approval
+        d = json.loads(out.stdout)
+        run = {"decision": d["decision"], "codes": [r["code"] for r in d["reasons"]]}
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError("unsupported decision CLI response") from None
+    if run["decision"] not in ("would_approve", "hold") or not all(
+            isinstance(c, str) for c in run["codes"]):
+        raise RuntimeError("unsupported decision CLI response")
+    return run
 
 
 def _label(fb: dict | None) -> str:
@@ -128,7 +143,8 @@ def _replay(binary: Path, binary_sha: str, cases: dict, cases_sha: str, feedback
     result = {
         "binary_sha256": binary_sha,
         "input": {"cases_sha256": cases_sha, "cases": len(cases),
-                  "feedback_sha256": feedback_sha},
+                  "feedback_sha256": feedback_sha,
+                  "unmatched_feedback": len(feedback.keys() - cases.keys())},
         "baseline": {"flags": []}, "candidate": {"flags": flags},
         "changed": [], "labels": {"baseline": dict(tally), "candidate": dict(tally)},
         "unlabelled": {"missing": 0, "unsure": 0, "conflicting": 0},

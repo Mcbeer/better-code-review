@@ -42,10 +42,13 @@ so `>> feedback.jsonl` builds the feedback file.
 
 ## Output
 
-One JSON object: binary SHA-256, input SHA-256s and case count, baseline and
+One JSON object: binary SHA-256, input SHA-256s, case count and
+`unmatched_feedback` (feedback records with no case of the same revision), baseline and
 candidate flags, `changed` (identity plus decision and reason codes on both
 sides), label counts per side (`correct_approvals`, `incorrect_approvals`,
-`correct_holds`, `unnecessary_holds`) and `unlabelled` counts. It holds no
+`correct_holds`, `unnecessary_holds`) and `unlabelled` counts. A CLI run that
+fails, takes over 60 s or gives an unknown response stops the whole replay
+with an error; it is never counted. It holds no
 diffs, coverage, reason details or comment text. In the example, the
 candidate holds a docs change a reviewer would approve, and approves a 2/3
 covered change a reviewer held.
