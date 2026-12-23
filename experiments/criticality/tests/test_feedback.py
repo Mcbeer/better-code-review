@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
 
@@ -133,3 +134,19 @@ def test_cli_reports_errors_without_output(capsys, monkeypatch):
     assert json.loads(out)["reasons"] == ["why"]
     assert feedback.main(["--repo", "bad", "--pr", "7", "--head", HEAD]) == 1
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("fail, message", [
+    (subprocess.TimeoutExpired(["gh"], 30, output="SECRET-out", stderr="SECRET-err"),
+     "error: gh api GET timed out after 30s\n"),
+    (FileNotFoundError(2, "No such file", "gh"), "error: cannot run gh\n"),
+])
+def test_gh_timeout_or_missing_exits_cleanly(capsys, monkeypatch, fail, message):
+    def run(args, **kw):
+        assert kw["timeout"] == feedback.GH_TIMEOUT_S
+        raise fail
+
+    monkeypatch.setattr(feedback.subprocess, "run", run)
+    assert feedback.main(["--repo", "o/r", "--pr", "7", "--head", HEAD]) == 1
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", message)

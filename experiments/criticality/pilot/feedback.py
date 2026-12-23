@@ -30,6 +30,7 @@ HUMAN = ("would_approve", "hold", "unsure")
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 KEYS = ("head", "shown", "human", "reason")
 PER_PAGE, MAX_PAGES, MAX_REASON = 100, 50, 200
+GH_TIMEOUT_S = 30  # per request
 _REPO = re.compile(r"(?!\.+/)[A-Za-z0-9_.-]+/(?!\.+$)[A-Za-z0-9_.-]+")  # no `.`/`..` parts
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # SHA-1 or SHA-256 object names
 
@@ -38,7 +39,13 @@ Api = Callable[[str], object]
 
 def gh_api(path: str) -> object:
     """One `gh api` GET request. Arguments go to `gh` directly, never to a shell."""
-    out = subprocess.run(["gh", "api", "-X", "GET", path], capture_output=True, text=True)
+    try:
+        out = subprocess.run(["gh", "api", "-X", "GET", path], capture_output=True,
+                             text=True, timeout=GH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"gh api GET timed out after {GH_TIMEOUT_S}s") from None
+    except OSError:  # gh missing or not executable
+        raise RuntimeError("cannot run gh") from None
     if out.returncode != 0:
         raise RuntimeError(f"gh api GET failed with exit {out.returncode}")
     return json.loads(out.stdout)
