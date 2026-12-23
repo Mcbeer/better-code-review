@@ -10,7 +10,7 @@ on:
   workflow_call:
     inputs:
       tool-sha:
-        description: 'Full 40-char commit SHA of tool-repo whose experiments/criticality runs the advisory (use the SHA in your uses: line)'
+        description: 'Full commit ID (40 or 64 lowercase hex) of tool-repo whose experiments/criticality runs the advisory (use the SHA in your uses: line)'
         required: true
         type: string
       tool-repo:
@@ -50,8 +50,8 @@ jobs:
             echo "::error::Invalid tool-repo: expected owner/repo."
             exit 1
           fi
-          if [[ ! "$TOOL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::tool-sha must be a full 40-char lowercase commit SHA."
+          if [[ ! "$TOOL_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "::error::tool-sha must be a full lowercase commit ID (40 or 64 hex)."
             exit 1
           fi
 
