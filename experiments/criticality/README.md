@@ -214,7 +214,7 @@ jobs:
     permissions:
       contents: read
     with:
-      tool-sha: <sha>   # same SHA; the commit must contain experiments/criticality
+      tool-sha: <sha>   # same full commit ID (40 or 64 hex); must contain experiments/criticality
 ```
 
 Without this caller job nothing runs: no Python, no model. With it, the review
